@@ -1,0 +1,4 @@
+interface:
+  display_name: "游戏 UE、原型与动效"
+  short_description: "按评审目标制作或修改游戏界面、流程图、可点击原型与动效样片"
+  default_prompt: "用 $game-ue-prototype 根据现有界面调整点击反馈，保留其余布局。"

@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.env
+.env.*
+sync-config.json
+records.json
+job.json
+mcp.json
+*.log
+*.local.*
+.DS_Store
+Thumbs.db

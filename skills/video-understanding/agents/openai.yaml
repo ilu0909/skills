@@ -1,0 +1,4 @@
+interface:
+  display_name: "视频与动效核对"
+  short_description: "按任务查看本地录屏或已上传的视频，核对转场、触发时机和画面表现"
+  default_prompt: "用 $video-understanding 对照这两个视频，找出转场和点击反馈的时序差异。"

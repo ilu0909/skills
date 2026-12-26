@@ -1,0 +1,10 @@
+{
+  "workspace": "C:/example",
+  "repo_master": "C:/example/master",
+  "repo_release": "C:/example/release",
+  "svn_exe": "svn",
+  "author": "your-svn-user",
+  "tools_dir": "C:/example/tools/svn-automation",
+  "records_json": "C:/example/data/records.json",
+  "changelog_out": "C:/example/reports"
+}
