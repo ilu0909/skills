@@ -1,0 +1,4 @@
+interface:
+  display_name: "游戏体验设计（UX · UE · UI）"
+  short_description: "从玩家目标梳理交互流程，设计和验收游戏界面、可点击原型与动效"
+  default_prompt: "用 $game-experience-design 走查这份组队原型，找出玩家可能卡住的地方，核对邀请反馈、弹窗层级和返回路径。"

@@ -6,7 +6,7 @@
 
 | 技能 | 适合处理的问题 |
 | --- | --- |
-| [游戏 UE 与交互原型](skills/game-ue-prototype/SKILL.md) | 根据策划案和截图梳理入口、状态、异常分支，制作流程图与可点击原型 |
+| [游戏体验设计（UX · UE · UI）](skills/game-experience-design/SKILL.md) | 走查玩家体验，梳理交互与异常分支，设计界面、原型和动效 |
 | [视频与动效核对](skills/video-understanding/SKILL.md) | 逐帧检查触发时刻、动作峰值、转场和循环衔接 |
 | [配置跨分支审计](skills/config-sync-audit/SKILL.md) | 按工作表、行键和字段区分漏同步与版本规划差异，导出变更汇总 |
 | [配置表 SVN 提交](skills/config-sheet-commit/SKILL.md) | 核对工作簿差异、锁和提交范围，按单文件回读修订记录 |
@@ -17,9 +17,9 @@
 
 ## 使用方法
 
-下载或克隆仓库，将 `skills/` 下需要的整个子目录复制到客户端的技能目录。例如在 Codex 中使用 `~/.codex/skills/game-ue-prototype/SKILL.md`。保留子目录中的脚本和参考资料，已有同名技能时先比较差异。重新打开会话后点名调用。
+下载或克隆仓库，将 `skills/` 下需要的整个子目录复制到客户端的技能目录。例如在 Codex 中使用 `~/.codex/skills/game-experience-design/SKILL.md`。保留子目录中的脚本和参考资料，已有同名技能时先比较差异。重新打开会话后点名调用。
 
-> 用 $game-ue-prototype 根据这两张截图画出组队邀请流程，补充拒绝、超时和重复邀请的返回路径。缺失画面标为待补。
+> 用 $game-experience-design 根据这两张截图画出组队邀请流程，补充拒绝、超时和重复邀请的返回路径。缺失画面标为待补。
 
 > 用 $config-sync-audit 只读比较两个版本的奖励表。按活动 ID 和档位联合定位，列出变化字段和判断版本归属的依据。
 
