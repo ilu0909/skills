@@ -1,0 +1,12 @@
+{
+  "A": {
+    "project": "C:/lab/client A",
+    "pid": 0,
+    "port": 0
+  },
+  "B": {
+    "project": "C:/lab/client B",
+    "pid": 0,
+    "port": 0
+  }
+}

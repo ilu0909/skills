@@ -55,6 +55,25 @@ $instance = @('--project',$cfg.project,'--pid',$unityPid,'--port',$port)
 
 隔离脚本按项目固定实际的 Lua 依赖版本。按原函数边界提取，核对 SHA、用例输入、桩、期望、实际和随机种子。新提交后重建基线，不套用旧行号和旧脚本的“通过”。差异集中到同一根因，一次登记。UI 模拟数据在独立环境使用，不向测试服发模拟接管、结算或奖励请求。临时补值才能跑通的结果只做定位，恢复后按原生流程重测。
 
+## 双端预检与离线运行时自检
+
+先完成 [安装说明](../README.md) 的 Python 环境配置。换机时用新目录保存本机参数，示例中的 0 需要换成实际值。每个客户端使用不同工程副本、PID、监听端口和测试角色。两端都进入播放模式后再预检。
+
+```powershell
+$skill = Join-Path $HOME '.codex/skills/unity-qa-loop'
+$local = Join-Path $HOME '.codex/unity-qa-loop'
+$py = "$local/.venv/Scripts/python.exe"
+& $py -B -X utf8 "$skill/scripts/test_portable.py"
+& $py -B -X utf8 "$skill/scripts/virtual_smoke.py" --seed 19 --count 50
+$pair = "$local/pair.json"
+if (!(Test-Path $pair)) { Copy-Item "$skill/assets/pair.example.json" $pair }
+# 填写 A、B 的 project、pid、port。相对路径以 pair.json 所在目录为准。
+& $py -B -X utf8 "$skill/scripts/dual_probe.py" --pair $pair
+# 已接入两套 Unity MCP 时追加 --mcp 核对场景。
+```
+
+`dual_probe.py` 只读两端的播放和场景状态，重启后要重填 PID 和实际端口。连通后分别核对登录目标与测试身份，按下文跑同场用例。`virtual_smoke.py` 用合成事件验证 Lua 5.1 和 5.4 的数据传递及旧回执过滤。公开包只提供通用预检和模拟示例，项目用例及服务端代码需在各自授权环境中接入。以上自检均不能作为联机通过的证据。
+
 ## 双端和对局
 
 A、B 使用独立工程、PID、监听端口、日志与获准测试角色。第二端若设置 `AIBRIDGE_PORT`，仅在该子进程的环境中设置。按当前登录数据分别核对，不复用第一端的结果。没有现成关系时，只有在本次授权范围内建立隔离测试关系。避免触碰真人、真实资产和旧号的免费次数。

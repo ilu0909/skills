@@ -37,6 +37,8 @@ $run = Join-Path $local ("runs/" + (Get-Date -Format yyyyMMdd_HHmmss))
 
 `OK` 只代表本机文件、命令或库能找到。`MISSING` 给出缺项，`NOT_CHECKED` 需在下列步骤联验。`--strict` 会把可选项缺失也记为失败。只检查 Unity 工程可传 `--project $cfg.project`。脚本不联网，不启动 Unity，不输出凭据。
 
+依赖装好后按 [双端预检与离线运行时自检](references/unity.md) 验证中文路径和两套 Lua 运行时。双端联调时另填本机两份工程的参数。
+
 ## 2. 接入 Git 和 SVN
 
 [Git for Windows](https://git-scm.com/install/windows) 可用 `winget install -e --id Git.Git`。从 [Apache 列出的发行包](https://subversion.apache.org/packages.html) 安装 Windows SVN，例如 SlikSVN，使用 TortoiseSVN 时勾选命令行组件。用 `Get-Command git.exe,svn.exe -All` 确认实际路径。工程已存在先核实归属。新机从项目提供的正式地址执行 `git clone` 和 `svn checkout` 到空目录，勿把不同分支混在一个工作副本。
