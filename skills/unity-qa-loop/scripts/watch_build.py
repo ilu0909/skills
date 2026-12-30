@@ -29,12 +29,20 @@ def stamp():
     return dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def run(*args, cwd=None, timeout=35):
+def run(*args, cwd=None, timeout=35, objects=None):
     env = {k:v for k,v in os.environ.items() if not k.startswith("UNITY_QA_")}
-    env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
-    return subprocess.check_output(args, cwd=cwd, stdin=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, timeout=timeout,
-                                   env=env).decode("utf-8-sig").strip()
+    for name in ("GIT_DIR","GIT_COMMON_DIR","GIT_WORK_TREE","GIT_INDEX_FILE","GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES","GIT_SHALLOW_FILE"):
+        env.pop(name,None)
+    env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", GIT_NO_LAZY_FETCH="1",
+               GIT_NO_REPLACE_OBJECTS="1")
+    if objects:
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(objects)
+    output = subprocess.check_output(args, cwd=cwd, stdin=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, timeout=timeout,
+                                     env=env).decode("utf-8-sig")
+    # Git 原始路径末尾可能有空格，无标题提交的最后一个字段也要保留。
+    return output.rstrip("\r\n") if args[0]=="git" else output.strip()
 
 
 def verify_profile(p):
@@ -76,38 +84,167 @@ def automated(p, author, title):
             or any(s and title.strip().lower().startswith(s.lower()) for s in p["automation_prefixes"]))
 
 
-def git_inputs(p, key, old, new, folder):
-    repo = p["repos"][key]
+class MissingHistory(ValueError):
+    pass
 
-    def history(base):
-        run("git", "merge-base", "--is-ancestor", old, new, cwd=base)
-        return run("git", "log", "--format=%H%x09%an%x09%s", old+".."+new, cwd=base)
 
+def rewritten_inputs(git, old, new, human, proof):
+    # 按树对象的文件模式、对象 ID 和路径比，保留空白、二进制及删除差异，不下载文件内容。
+    flags = ("--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv",
+             "--no-color", "--ignore-submodules=none")
+    def target(line):
+        meta, path = line.split("\t",1)
+        _, mode, _, oid, _ = meta.split()
+        return path, (mode,oid)
+
+    net = dict(target(line) for line in git("diff",*flags,old,new,"--").splitlines())
+    require(net, "树有变化但未读到文件差异")
+    proof["files"] = len(net)
+    lines = git("log","--left-right","--format=%m%H","--diff-merges=first-parent","--no-notes",
+                "--no-show-signature",*flags,old+"..."+new,"--")
+    previous, right = set(), []
+    side, sha = None, None
+    for line in lines.splitlines():
+        if not line:
+            continue
+        if line[0] in "<>":
+            side, sha = line[0], line[1:]
+        elif line.startswith(":"):
+            require(side, "文件差异缺少所属提交")
+            path, result = target(line)
+            if path in net:
+                if side=="<":
+                    previous.add(line)
+                else:
+                    right.append((sha,line,path,result))
+    # 只重放旧改动的提交不算新增。旧侧单方面消失的内容不能据新侧提交推断打版。
+    represented, inputs = set(), set()
+    for sha,line,path,result in right:
+        if line not in previous:
+            if result==net[path]:
+                represented.add(path)
+            if sha in human:
+                inputs.add(sha)
+    proof["unexplained"] = len(net)-len(represented)
+    require(not proof["unexplained"], "重排后存在无法归属新提交的文件差异，核实是否撤回旧改动")
+    return [sha for sha in human if sha in inputs]
+
+
+def git_history(p, git, old, new, proof):
+    shallow = git("rev-parse","--is-shallow-repository")=="true"
     try:
-        lines = history(repo)
-    except subprocess.CalledProcessError:
-        # 只在当前验收目录取提交历史，不切换、拉取或改写开发者的工作副本。
-        cache = folder/(key+".git")
-        remote = run("git", "remote", "get-url", "origin", cwd=repo)
+        bases = git("merge-base","--all",old,new).splitlines()
+    except subprocess.CalledProcessError as e:
+        if e.returncode!=1:
+            raise
+        if shallow:
+            raise MissingHistory("浅库缺共同祖先") from None
+        raise ValueError("新旧提交没有共同祖先") from None
+    proof["bases"] = bases
+    require(len(bases)==1, "无法唯一确认共同祖先")
+    base = bases[0]
+    left, right = [], {}
+    lines = git("log","--left-right","--format=%m%H%x09%an%x09%s","--no-notes",
+                "--no-show-signature","--no-color",old+"..."+new,"--")
+    for line in lines.splitlines():
+        ref,author,title = line.split("\t",2)
+        require(ref[0] in "<>", "无法确认提交方向")
+        if ref[0]=="<":
+            left.append(ref[1:])
+        else:
+            right[ref[1:]] = not automated(p,author,title)
+    proof.update(left=len(left),right=len(right))
+    if shallow:
+        path = Path(git("rev-parse","--path-format=absolute","--git-path","shallow"))
+        if set(path.read_text(encoding="ascii").splitlines()).intersection(set(left)|set(right)):
+            raise MissingHistory("提交区间跨越浅库边界")
+    old_tree,new_tree = git("log","--no-walk=unsorted","--format=%T","--no-notes",
+                            "--no-show-signature",old,new,"--").splitlines()
+    proof.update(oldTree=old_tree,newTree=new_tree)
+    require(new!=base and right, "远端已回退到旧提交")
+    human = [sha for sha in right if right[sha]]
+    if base==old:
+        proof["kind"] = "fast-forward"
+        return human
+    require(left, "非快进历史缺失旧侧提交")
+    if old_tree==new_tree:
+        proof.update(kind="same-tree",files=0)
+        return []
+    proof["kind"] = "rewrite"
+    return rewritten_inputs(git,old,new,human,proof)
+
+
+def git_inputs(p, key, old, new, folder, report=None):
+    repo = p["repos"][key]
+    proof = dict(repo=key,old=old,new=new,depth=0)
+
+    def local(*args):
+        return run("git",*args,cwd=repo)
+
+    def compare():
+        try:
+            return git_history(p,local,old,new,proof)
+        except (subprocess.CalledProcessError,MissingHistory):
+            pass
+        # 仅读开发者仓库。完整库可提供已从远端移走的旧对象，浅库不能借用其截断历史。
+        require(folder is not None, "缺少隔离历史目录")
+        cache = Path(folder)/(key+".git")
+        remote = local("remote","get-url","origin")
         require(not remote.startswith("-") and not
                 (remote.startswith(("https:", "http:")) and "@" in url.urlsplit(remote).netloc),
                 "请使用凭据管理器配置仓库")
+        require(cache.resolve()==Path(folder).resolve()/cache.name and cache.resolve()!=Path(repo).resolve(),
+                "历史缓存须在本轮目录内且与开发者仓库分离")
         if not cache.exists():
-            run("git", "init", "--bare", str(cache))
-        run("git", "fetch", "--depth=256", "--filter=tree:0", "--no-tags",
-            remote, "refs/heads/"+p["branch"], cwd=cache, timeout=120)
-        lines = history(cache)
-    commits = [l.split("\t", 2) for l in lines.splitlines()]
-    require(commits, "Git 区间为空，核对分支历史")
-    return [sha for sha, author, title in commits if not automated(p, author, title)]
+            run("git","init","--bare","--object-format="+("sha256" if len(new)==64 else "sha1"),str(cache))
+        objects = None
+        if local("rev-parse","--is-shallow-repository")=="false":
+            path = Path(local("rev-parse","--path-format=absolute","--git-path","objects"))
+            if not any((path/"pack").glob("*.promisor")):
+                objects = path
+
+        def cached(*args):
+            return run("git",*args,cwd=cache,objects=objects,timeout=120 if args[0]=="fetch" else 35)
+
+        require(cached("rev-parse","--is-bare-repository")=="true", "请使用独立裸库")
+        for depth in (256,1024):
+            proof["depth"] = depth
+            fetch = ("fetch","--depth="+str(depth),"--filter=blob:none","--no-tags",remote)
+            cached(*fetch,"refs/heads/"+p["branch"])
+            require(cached("rev-parse","FETCH_HEAD")==new, "拉取期间远端提交改变，请重新观察")
+            try:
+                return git_history(p,cached,old,new,proof)
+            except (subprocess.CalledProcessError,MissingHistory):
+                # 旧提交可能已经不在新分支的可达范围内，单独补旧侧历史。
+                try:
+                    cached(*fetch,old)
+                    return git_history(p,cached,old,new,proof)
+                except (subprocess.CalledProcessError,MissingHistory):
+                    continue
+        raise MissingHistory("限定深度内无法核实完整的提交区间")
+
+    try:
+        require(all(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})",s) for s in (old,new))
+                and len(old)==len(new) and old!=new, "请核对新旧 Git 提交")
+        ids = compare()
+    except (ValueError,OSError,subprocess.SubprocessError) as e:
+        why = str(e) if isinstance(e,ValueError) else "Git 历史或文件树未能完整读取"
+        if report:
+            report(dict(proof,decision="review",reason=why))
+        if isinstance(e,(OSError,subprocess.SubprocessError)):
+            raise
+        raise ValueError(f"{key} {why}，保留原水位") from None
+    if report:
+        report(dict(proof,decision="changed" if ids else "skip",inputs=ids))
+    return ids
 
 
-def changes(p, before, now, folder):
+def changes(p, before, now, folder, report=None):
     require(before.keys() == now.keys() and before["svn"] <= now["svn"], "来源变更或修订回退")
     result = {}
     for key in p["repos"]:
         if before[key] != now[key]:
-            ids = git_inputs(p, key, before[key], now[key], folder)
+            ids = git_inputs(p, key, before[key], now[key], folder, report)
             if ids:
                 result[key] = ids
     if now["svn"] != before["svn"]:
@@ -205,15 +342,21 @@ class Jenkins:
         require(all(params.get(k) == v for k, v in self.p["params"].items()), "实际打版参数不匹配")
         return {k: b.get(k) for k in ("number", "queueId", "building", "result")}
 
-def cycle(p, folder, st, ci, save, allowed, source=heads, diff=changes):
+def cycle(p, folder, st, ci, save, allowed, source=heads, diff=None):
     current = source(p)
     q, _ = ci.info()
     previous = st["number"]
     was_building = st.get("job", {}).get("building")
     require(q["number"] >= previous, "构建编号回退，核实 Jenkins 任务")
-    st.update(number=q["number"], poll=stamp(), job=q)
+    delta, proofs = None, []
     if st["seen"] != current:
-        delta = diff(p, st["seen"], current, folder)
+        def report(proof):
+            proofs.append(proof)
+            save("git-history", **proof)
+        delta = (changes(p,st["seen"],current,folder,report) if diff is None
+                 else diff(p,st["seen"],current,folder))
+    st.update(number=q["number"], poll=stamp(), job=q)
+    if delta is not None:
         st["seen"] = current
         if delta:
             # 在构建期间观察到的提交可能已经被流水线检出。先保留该号供人工核对。
@@ -221,10 +364,19 @@ def cycle(p, folder, st, ci, save, allowed, source=heads, diff=changes):
             pending = st.setdefault("pending", {"after": after, "changes": {}})
             pending["heads"] = current
             for k, ids in delta.items():
-                pending["changes"].setdefault(k, []).extend(ids)
+                pending["changes"][k] = list(dict.fromkeys(pending["changes"].get(k,[])+ids))
             save("remote", changes=delta)
         else:
-            save("automation-output-ignored")
+            # 尚未提交的构建改用同树的新头，在途和已完成构建仍保留原始凭据。
+            pending = st.get("pending")
+            for proof in proofs:
+                if (pending and proof["kind"]=="same-tree"
+                        and pending["heads"].get(proof["repo"])==proof["old"]):
+                    pending["heads"] = dict(pending["heads"],**{proof["repo"]:proof["new"]})
+            if any(proof["kind"]=="same-tree" for proof in proofs):
+                save("history-realigned",heads=current)
+            else:
+                save("automation-output-ignored")
     save("poll")
     if "ticket" in st:
         ticket = st["ticket"]

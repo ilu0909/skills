@@ -1,4 +1,4 @@
-"""离线演练。只使用模拟回执和内存数据，不连接 Jenkins、Unity、钉钉和远端仓库。"""
+"""离线演练。使用模拟回执和临时本地 Git 库，不连接 Jenkins、Unity、钉钉和远端仓库。"""
 import io
 import tempfile
 import shutil
@@ -344,6 +344,224 @@ class WatchTests(unittest.TestCase):
         reply.getheader.return_value="https://other.invalid/queue/item/21/"
         with self.assertRaises(ValueError):
             ci.submit(self.p["params"],lambda:True)
+
+
+@unittest.skipUnless(shutil.which("git"),"未安装 Git，不能验收提交监听")
+class GitHistoryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        env = {k:v for k,v in w.os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_ALLOW_PROTOCOL="file",GIT_CONFIG_GLOBAL=w.os.devnull,GIT_CONFIG_NOSYSTEM="1")
+        clean = patch.dict(w.os.environ,env,clear=True)
+        clean.start()
+        cls.addClassCleanup(clean.stop)
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(tmp.name).resolve()
+        cls.repo = cls.root/"local.git"
+        w.run("git","init","--bare",str(cls.repo))
+        w.run("git","config","uploadpack.allowFilter","true",cwd=cls.repo)
+        script = []
+        def commit(branch,mark,parent,path,value,author="qa"):
+            script.extend([f"commit refs/heads/{branch}",f"mark :{mark}",
+                           f"committer {author} <user@example.invalid> 1700000000 +0000",
+                           "data 3","fix"])
+            if parent:
+                script.append(f"from :{parent}")
+            if value is None:
+                script.append("D "+path)
+            else:
+                script.extend(["M 100644 inline "+path,"data "+str(len(value.encode())),value])
+            script.append("")
+        commit("base",1,0,"original","base")
+        # 旧侧 20 个独立变更，新侧反序重放后再增加两个真正的改动。
+        for i in range(20):
+            commit("old",i+2,i+1,"file"+str(i),"original")
+            commit("reordered",i+22,i+21 if i else 1,"file"+str(19-i),"original")
+        commit("fix",42,41,"file1","changed")
+        commit("qa-feature",43,42,"original",None)
+        commit("bot",44,41,"bot-only","output","Jenkins")
+        commit("mixed",45,43,"generated","data","Jenkins")
+        commit("dropped",46,1,"file1","original")
+        commit("unrelated",47,0,"original","base")
+        commit("later",48,21,"file2","original ")
+        commit("both",49,48,"bot-only","output","Jenkins")
+        commit("space",50,41,"file2","original ")
+        for i in range(300):
+            commit("long",51+i,50+i if i else 21,"file3",str(i))
+        commit("binary",351,41,"new.bin","\x00\x01")
+        w.subprocess.run(["git","fast-import","--quiet"],input=("\n".join(script)+"\n").encode(),
+                         cwd=cls.repo,check=True,capture_output=True,timeout=30)
+        cls.refs = {name:sha for sha,name in (line.split() for line in w.run(
+            "git","for-each-ref","--format=%(objectname) %(refname:short)","refs/heads",cwd=cls.repo).splitlines())}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=self.root)
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.p = w.load(Path(__file__).resolve().parents[1]/"assets/profile.example.json")
+        self.p.update(branch="qa-feature",repos={"server":self.repo})
+        self.st = {"seen":{"server":self.refs["old"],"svn":1},"number":1,"history":[]}
+        self.ci = Mock()
+        self.ci.info.return_value = (dict(number=1,building=False,queued=None),{})
+        self.ci.submit.return_value = 88
+        self.ci.locate.return_value = None
+        self.events = []
+
+    def tick(self, branch, allowed=True):
+        current = dict(server=self.refs[branch],svn=1)
+        w.cycle(self.p,self.folder,self.st,self.ci,lambda event,**data:self.events.append((event,data)),
+                lambda:allowed,lambda p:current)
+
+    def test_rewrite_real_changes_once(self):
+        self.tick("qa-feature")
+        self.assertEqual(self.events[0][0],"git-history")
+        proof = self.events[0][1]
+        self.assertEqual((proof["kind"],proof["left"],proof["right"],proof["files"]),("rewrite",20,22,2))
+        self.assertEqual(proof["bases"],[self.refs["base"]])
+        self.assertEqual(set(self.st["ticket"]["changes"]["server"]),{self.refs["fix"],self.refs["qa-feature"]})
+        self.st = json.loads(json.dumps(self.st))
+        self.tick("qa-feature")
+        self.ci.submit.assert_called_once()
+
+    def test_only_reorder_and_then_new_input(self):
+        self.tick("reordered")
+        self.tick("reordered")
+        proof = self.events[0][1]
+        self.assertEqual(proof["kind"],"same-tree")
+        self.assertEqual(proof["oldTree"],proof["newTree"])
+        self.assertEqual(self.st["seen"]["server"],self.refs["reordered"])
+        self.assertNotIn("pending",self.st)
+        self.ci.submit.assert_not_called()
+        self.tick("fix")
+        self.assertEqual(self.st["ticket"]["changes"],{"server":[self.refs["fix"]]})
+
+    def test_return_to_ancestor_and_missing_inputs(self):
+        for name in ("base","unrelated","dropped"):
+            with self.subTest(name=name):
+                before = json.dumps(self.st)
+                with self.assertRaisesRegex(ValueError,"保留原水位"):
+                    self.tick(name)
+                self.assertEqual(before,json.dumps(self.st))
+                self.assertEqual(self.events[-1][1]["decision"],"review")
+                self.ci.submit.assert_not_called()
+
+    def test_pending_survives_reorder_and_failed_poll(self):
+        self.st["seen"]["server"]=self.refs["base"]
+        self.tick("old",False)
+        self.tick("reordered",False)
+        pending = json.dumps(self.st["pending"])
+        with self.assertRaises(ValueError):
+            self.tick("base")
+        self.assertEqual(json.dumps(self.st["pending"]),pending)
+        self.tick("reordered")
+        self.assertEqual(len(self.st["ticket"]["changes"]["server"]),20)
+        self.assertEqual(self.st["ticket"]["heads"]["server"],self.refs["reordered"])
+        self.ci.submit.assert_called_once()
+
+    def test_reorder_keeps_active_ticket(self):
+        self.st["seen"]["server"]=self.refs["base"]
+        self.tick("old")
+        ticket = json.dumps(self.st["ticket"])
+        self.tick("reordered")
+        self.assertNotIn("pending",self.st)
+        self.assertEqual(json.dumps(self.st["ticket"]),ticket)
+        self.ci.submit.assert_called_once()
+
+    def test_ignore_generated_changes_in_rewrite(self):
+        self.tick("bot")
+        self.ci.submit.assert_not_called()
+        self.assertEqual(self.events[0][1]["decision"],"skip")
+
+    def test_rewritten_bot_does_not_hide_changes(self):
+        self.tick("mixed")
+        self.assertEqual(set(self.st["ticket"]["changes"]["server"]),{self.refs["fix"],self.refs["qa-feature"]})
+
+    def test_fast_forward_keeps_human_commit(self):
+        self.tick("both")
+        self.assertEqual(self.st["ticket"]["changes"]["server"],[self.refs["later"]])
+
+    def test_whitespace_change_is_real(self):
+        self.tick("space")
+        self.assertEqual(self.st["ticket"]["changes"]["server"],[self.refs["space"]])
+
+    def test_binary_change_is_real(self):
+        self.tick("binary")
+        self.assertEqual(self.st["ticket"]["changes"]["server"],[self.refs["binary"]])
+
+    def shallow(self):
+        local = self.folder/"shallow.git"
+        w.run("git","clone","--bare","--depth=1","--branch","qa-feature",self.repo.as_uri(),str(local))
+        self.p["repos"]["server"] = local
+        return local
+
+    def test_shallow_recovery_only_in_private_cache(self):
+        local = self.shallow()
+        before = (local/"shallow").read_bytes()
+        self.tick("qa-feature")
+        self.assertEqual((local/"shallow").read_bytes(),before)
+        self.assertFalse((local/"FETCH_HEAD").exists())
+        self.assertEqual(self.events[0][1]["depth"],256)
+        self.assertEqual(self.events[0][1]["kind"],"rewrite")
+        self.ci.submit.assert_called_once()
+
+    def test_shallow_history_missing_does_not_advance(self):
+        self.shallow()
+        self.st["seen"]["server"]="f"*40
+        with self.assertRaisesRegex(ValueError,"保留原水位"):
+            self.tick("qa-feature")
+        self.assertEqual(self.st["seen"]["server"],"f"*40)
+        self.assertEqual(self.events[-1][1]["decision"],"review")
+        self.ci.submit.assert_not_called()
+
+    def test_branch_moved_during_fetch(self):
+        self.shallow()
+        with self.assertRaisesRegex(ValueError,"远端提交改变"):
+            self.tick("space")
+        self.assertEqual(self.st["seen"]["server"],self.refs["old"])
+        self.ci.submit.assert_not_called()
+
+    def test_deepen_without_changing_source(self):
+        local = self.shallow()
+        self.p["branch"]="long"
+        self.tick("long")
+        self.assertEqual(len(self.st["ticket"]["changes"]["server"]),300)
+        self.assertEqual(self.events[0][1]["depth"],1024)
+        self.assertTrue((local/"shallow").is_file())
+        self.assertFalse((local/"FETCH_HEAD").exists())
+        self.ci.submit.assert_called_once()
+
+    def test_local_old_head_when_remote_has_only_rewrite(self):
+        local,remote = self.folder/"old.git",self.folder/"new.git"
+        for dest,branch in ((local,"old"),(remote,"qa-feature")):
+            w.run("git","clone","--bare","--single-branch","--branch",branch,self.repo.as_uri(),str(dest))
+        w.run("git","remote","set-url","origin",remote.as_uri(),cwd=local)
+        self.p["repos"]["server"]=local
+        self.tick("qa-feature")
+        self.assertEqual(w.run("git","rev-parse","HEAD",cwd=local),self.refs["old"])
+        self.assertFalse((local/"FETCH_HEAD").exists())
+        self.assertEqual(self.events[0][1]["kind"],"rewrite")
+        self.assertEqual(self.events[0][1]["files"],2)
+        self.ci.submit.assert_called_once()
+
+    def test_incomplete_second_repository_preserves_both_heads(self):
+        self.p["repos"]["client"]=self.repo
+        self.st["seen"]["client"]=self.refs["old"]
+        current = dict(server=self.refs["qa-feature"],client=self.refs["base"],svn=1)
+        before = json.dumps(self.st)
+        with self.assertRaisesRegex(ValueError,"保留原水位"):
+            w.cycle(self.p,self.folder,self.st,self.ci,Mock(),lambda:True,lambda p:current)
+        self.assertEqual(json.dumps(self.st),before)
+        self.ci.submit.assert_not_called()
+
+    def test_svn_and_rewrite_share_one_request(self):
+        current = dict(server=self.refs["qa-feature"],svn=2)
+        xml = '<log><logentry revision="2"><author>qa</author><msg>fix</msg></logentry></log>'
+        with patch.object(w,"svn",return_value=xml):
+            w.cycle(self.p,self.folder,self.st,self.ci,Mock(),lambda:True,lambda p:current)
+        self.assertEqual(self.st["ticket"]["changes"]["svn"],[2])
+        self.assertEqual(len(self.st["ticket"]["changes"]["server"]),2)
+        self.ci.submit.assert_called_once()
 
 
 class OwnerTests(unittest.TestCase):
