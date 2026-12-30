@@ -1,0 +1,107 @@
+{
+  "feature": "样例功能",
+  "newRound": true,
+  "intent": "new",
+  "name": "样例功能 BUG 验收 第二轮",
+  "copyFrom": "old-sheet",
+  "createdId": "new-sheet",
+  "last": 5,
+  "source": {
+    "feature": "样例功能",
+    "name": "样例功能 BUG 验收 第一轮",
+    "type": "axls",
+    "id": "old-sheet",
+    "exportId": "old-sheet",
+    "complete": true,
+    "dropdown": {
+      "first": 2,
+      "last": 5,
+      "continuous": true,
+      "multi": false,
+      "options": [
+        {
+          "value": "待处理",
+          "color": "#FFE8B8"
+        },
+        {
+          "value": "修复中",
+          "color": "#D9EBFF"
+        },
+        {
+          "value": "待复测",
+          "color": "#E7DCFF"
+        },
+        {
+          "value": "已通过",
+          "color": "#CEF2DE"
+        }
+      ]
+    }
+  },
+  "target": {
+    "feature": "样例功能",
+    "name": "样例功能 BUG 验收 第二轮",
+    "type": "axls",
+    "id": "new-sheet",
+    "exportId": "new-sheet",
+    "complete": true,
+    "empty": true,
+    "dropdown": {
+      "first": 2,
+      "last": 5,
+      "continuous": true,
+      "multi": false,
+      "options": [
+        {
+          "value": "待处理",
+          "color": "#FFE8B8"
+        },
+        {
+          "value": "修复中",
+          "color": "#D9EBFF"
+        },
+        {
+          "value": "待复测",
+          "color": "#E7DCFF"
+        },
+        {
+          "value": "已通过",
+          "color": "#CEF2DE"
+        }
+      ]
+    }
+  },
+  "share": {
+    "authorized": true,
+    "group": "example-group",
+    "matches": [
+      "example-group"
+    ],
+    "role": "EDITOR",
+    "readOnlyRequested": false,
+    "notify": false,
+    "previous": {
+      "node": "old-sheet",
+      "group": "example-group",
+      "role": "EDITOR"
+    },
+    "acl": {
+      "node": "new-sheet",
+      "complete": true,
+      "members": [
+        {
+          "type": "CONVERSATION",
+          "id": "example-group",
+          "roleId": "EDITOR"
+        }
+      ]
+    },
+    "url": "https://qa.example.invalid/sheets/new-sheet",
+    "resolvedId": "new-sheet",
+    "historyGroup": "example-group",
+    "historyComplete": true,
+    "messages": [],
+    "attempted": false,
+    "approvedHost": "qa.example.invalid"
+  }
+}

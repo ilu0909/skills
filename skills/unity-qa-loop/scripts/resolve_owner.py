@@ -32,8 +32,18 @@ def dws_program():
 
 def dws(*args):
     env = {k:v for k,v in os.environ.items() if not k.startswith("UNITY_QA_")}
-    raw = subprocess.run([dws_program(), *args, "--format", "json"], stdin=subprocess.DEVNULL,
-                         capture_output=True, env=env, timeout=45)
+    cmd = [dws_program(), *args, "--format", "json"]
+    reads = (("profile","list"),("auth","status"),("drive","info"),("sheet","+list-sheets"),
+             ("sheet","info"),("sheet","csv-get"))
+    # 只读超时可再开一次独立进程。写入由 fill 回读原行确认，不能重发。
+    for timeout in (45,75):
+        try:
+            raw = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=timeout)
+            break
+        except subprocess.TimeoutExpired:
+            if args[:2] not in reads:
+                raise
+            require(timeout==45, "DWS 两次读取超时，请留存范围并核对原表")
     require(raw.returncode == 0, "DWS 操作未确认，按同一账号核对权限与结果，不自动重试写入")
     obj = json.loads(raw.stdout.decode("utf-8-sig"))
     data = obj.get("result", obj.get("data", obj))
