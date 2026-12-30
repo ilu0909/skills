@@ -86,6 +86,8 @@ Windows 使用 npm 安装时，若 PATH 只有 `dws.cmd`，分工脚本会在该
 
 ## 5. Unity MCP 安装和接入
 
+工程、Play 和场景操作优先用 Unity MCP，游戏内界面、输入和取证优先用工程 AIBridge。两者可独立使用。其次用命令行、脚本、日志和获准的 API。Computer Use、`@oai/sky` 和桌面键鼠模拟默认禁用，工作区禁止时始终禁止。
+
 1. 从 `ProjectSettings/ProjectVersion.txt` 确认编辑器完整版本。用 [Unity Hub](https://unity.com/download) 安装同版 Editor 和对应平台组件，检查许可。工程已指定 Android 时同步安装对应平台支持，沿用项目要求的 SDK、NDK 和 JDK。
 2. 先看 `Packages/manifest.json`、`packages-lock.json` 和本地包。已有 `com.coplaydev.unity-mcp` 时恢复项目锁定版本。`file:` 引用须相对 manifest 所在目录解析，缺本地包时从同一工程版本补齐。仅在允许新增插件的工程，通过 Package Manager 的 Add package from git URL 填入 `https://github.com/CoplayDev/unity-mcp.git?path=/MCPForUnity#<项目指定版本>`。以 [MCP for Unity 的安装说明](https://github.com/CoplayDev/unity-mcp) 和锁定版本 README 为准。
 3. 插件使用 uv 时按 [uv 安装说明](https://docs.astral.sh/uv/getting-started/installation/) 执行 `winget install -e --id astral-sh.uv`。重开终端后验证 `uv --version`、`uvx --version`。Unity 看不到新 PATH 时完整重启 Hub 和 Editor，或在插件中指定已核验的可执行文件。
@@ -94,7 +96,7 @@ Windows 使用 npm 安装时，若 PATH 只有 `dws.cmd`，分工脚本会在该
 
 ## 6. 工程 AIBridge 接入
 
-AIBridge 是工程内的 Editor 组件，公开包只含兼容桥接的状态、场景、文本和截图示例，不含游戏内专用登录和操控逻辑。检查 `Assets/Editor/AIBridge` 内的 `AIBridgeJson.cs`、`AIBridgeOps.cs`、`AIBridgeServer.cs` 和配套 meta。若缺失，先核对 SVN 分支及修订，在授权的测试副本按原工程方式恢复整套组件。该分支没有组件时由维护人提供适配版本，先用 Unity MCP 和编辑器日志完成能验证的部分。不要自行向只读工程加 C#。
+AIBridge 是工程内的 Editor 组件，公开包只含兼容桥接的状态、场景、文本和截图示例，不含游戏内专用登录、上传或输入脚本与操控逻辑。检查 `Assets/Editor/AIBridge` 内的 `AIBridgeJson.cs`、`AIBridgeOps.cs`、`AIBridgeServer.cs` 和配套 meta。若缺失，先核对 SVN 分支及修订，在授权的测试副本按原工程方式恢复整套组件。该分支没有组件时由维护人提供适配版本，先用 Unity MCP 和编辑器日志完成能验证的部分。不要自行向只读工程加 C#。
 
 该实现编译后自动监听本机。需要指定端口时只给新启动的目标进程配置 `AIBRIDGE_PORT`，启动后恢复当前终端原值。默认端口或占用后的顺延端口均以日志为准。按 [Unity 实例绑定](references/unity.md) 找本次启动的 Editor 日志和进程，读取 `[AIBridge] listening on`，核对监听端口归属。双开分别记录每个进程。
 
@@ -103,7 +105,7 @@ Get-NetTCPConnection -State Listen -OwningProcess $unityPid | Select-Object Loca
 & $py -B -X utf8 "$skill/scripts/unity_probe.py" status --project $cfg.project --pid $unityPid --port $port
 ```
 
-检查场景、编译和暂停状态。无监听先看编译错误与组件版本，进程重启后重新绑定。登录后再核服号与角色。探测通过不代表真实联机或实战已通过。
+检查场景、编译和暂停状态。无监听先看编译错误与组件版本，进程重启后重新绑定。登录后再核服号与角色。探测通过不代表真实联机或实战已通过。桥接断连或找不到控件时先按 [Unity 实测与证据](references/unity.md) 排查连接与实例归属，仍不可用就把该步标为阻塞，不自动改用桌面键鼠模拟。
 
 ## 7. Jenkins 环境与权限验证
 

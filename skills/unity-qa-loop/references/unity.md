@@ -1,6 +1,6 @@
 # Unity 实测与证据
 
-每次开测先核对策划案和用例。重启前检查[BUG 日志](bug-logs.md)是否已经留存，登录时先处理待上传日志，再按[选服和大厅命令](test-commands.md)绑定本轮服号和测试角色。不同测试者、双端和不同服分开留证。
+每次开测先核对策划案和用例。重启前检查[BUG 日志](bug-logs.md)是否已经留存并核实，没有获准的工程上传接口时按「待上传」处理，再按[选服和大厅命令](test-commands.md)绑定本轮服号和测试角色。不同测试者、双端和不同服分开留证。
 
 ## 重启与实例绑定
 
@@ -24,23 +24,24 @@ Get-NetTCPConnection -State Listen -OwningProcess $player.Id | Select-Object Loc
 
 ## 桥接操作
 
-优先用已连接的 Unity MCP 工程工具。Windows 项目有原生 AIBridge 时，可用附带的 `unity_probe.py`。脚本只连接本机回环地址，依赖与示例兼容的桥接协议。没有桥接时检查工程已有入口和日志，不向工程插 C# 或补运行时修改来制造通过。
+工程、Play 和场景操作优先用已连接的 Unity MCP 工程工具，游戏内界面、输入和取证优先用工程 AIBridge。Windows 项目有原生 AIBridge 时，可用附带的 `unity_probe.py`。脚本只连接本机回环地址，依赖与示例兼容的桥接协议。两种工具可独立使用。没有桥接时检查工程已有入口和日志，不向工程插 C# 或补运行时修改来制造通过。
 
 ```powershell
 $bridge = "$skill/scripts/unity_probe.py"
 $instance = @('--project',$cfg.project,'--pid',$unityPid,'--port',$port)
 & $py -B -X utf8 $bridge status @instance
-& $py -B -X utf8 $bridge scene @instance
+# 仅在 Unity MCP 已接入时单独核对场景
+# & $py -B -X utf8 $bridge scene @instance
 # 确认入口场景正确、编译结束后，由 Unity MCP manage_editor play。
 & $py -B -X utf8 $bridge texts @instance --contains 'Panel'
-& $py -B -X utf8 $bridge shot @instance --out "$run/run$number/A-before.png"
-# 在项目自己的测试环境中进行一次授权操作，然后取第二张图。
-& $py -B -X utf8 $bridge shot @instance --out "$run/run$number/A-after.png"
+# 常规检查用 status 和 texts。需要画面证据时单独执行下一行。
+# & $py -B -X utf8 $bridge shot @instance --out "$run/run$number/A-after.png"
 ```
 
-- `status` 核对 playing、compiling、paused、frame、scene、lua。`scene` 通过 MCP 本地 FRAMING=1 协议只读当前场景。本包没有项目专用的登录信息提取和控件点击实现。请用本项目批准的工具核实角色和区服。
-- `texts` 从 UI 文本组件取 active 路径和有限、初步脱敏的文本。先看整屏，遇同名控件或列表复用，检查当前角色对应行、父节点、可交互状态、是否受遮挡。`shot` 只写工程外未使用的 PNG 路径，命名含版本、A/B、步骤和时间。需要视觉验收时按项目规则读 `game-experience-design` 并亲看全图，核对字色、截断、点击区域、角标和遮挡，旧 UI 的非功能差异不提单。
+- `status` 核对 playing、compiling、paused、frame、scene、lua。`scene` 通过 MCP 本地 FRAMING=1 协议只读当前场景。公开包不含项目专用的登录、点击、上传或输入脚本。请用本项目批准的工具或工程已有接口核实角色和区服。
+- `texts` 从 UI 文本组件取 active 路径和有限、初步脱敏的文本。先查控件树。遇同名控件或列表复用时，检查当前角色对应行、父节点、可交互状态、是否受遮挡。常规以 `status` 和 `texts` 回读为准，不用截图轮询判断界面状态。`shot` 只在视觉验收、失败取证或使用者明确要求时由桥接取 Game View，只写工程外未使用的 PNG 路径，命名含版本、A/B、步骤和时间。需要视觉验收时按项目规则读 `game-experience-design` 并亲看全图，核对字色、截断、点击区域、角标和遮挡，旧 UI 的非功能差异不提单。
 - 测试机已有控制器可使用工程 AIBridge 的 `ui/tree`、`status`、`ui/texts`、`shot` 和只读 Lua 取样。必要时用脚本模块 `Unity(project, pid, port).bridge("ui", action="tree", root=..., depth=3, limit=300)` 查控件树。`ui` 调用要写明 action，默认可能是 click。不保存完整账号、凭据、聊天记录或未脱敏控制台。
+- 桥接断连或找不到控件时，先按本节排查连接、实例归属和工程已有接口。仍不可用就只把该步骤标为阻塞，继续其余可测项，不自动改用桌面键鼠模拟或其他设备操作。
 - 登录角色或区服不匹配、帧不推进、编译中、登录未完成时停写，查独立日志和桥接。连续不同时间采样，排除暂停、加载、限帧和模态窗口。卡死且已允许重启时只处置已核实的目标 PID。布局文件占用先查同工程残留进程，等释放再启动，保留其他项目和布局。无法安全处置时记录阻塞，先跑离线或另一端。禁止通过删锁文件、杀全部 Unity、清空 Library 解决。
 
 ## 分层验证
