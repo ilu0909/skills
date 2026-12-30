@@ -7,6 +7,12 @@ description: 用户指定 CodeBuddy 或判断代码、程序子任务适合外�
 
 先比较同类实测质量、上下文和复核成本。Codex 更擅长时自己做。决定委派后核对目标项目、分支与已有修改，只交付可独立验收的部分。混合任务按产物拆分，写入范围不重叠。程序岗保留技术决策和合并职责，Codex 亲自审核每次交付。禁止递归派单。
 
+## 交接和复核
+
+交给执行方的内容包括工作目录、可改文件、只读依赖、要复现的现象和通过标准。修改前先读同模块的相近实现，沿用已有命名、接口和生命周期。记录派单前的已有改动，禁止用回退整个工作区的方式处理冲突。
+
+例如排查重复点击，只读追踪按钮回调到请求发送的调用链。确认需要修复后再指定可写文件。复验时分别检查单击、连续点击和失败重试，核对实际发出的请求次数。
+
 ## 选模型
 
 使用 [dispatch.ps1](scripts/dispatch.ps1) 的 `-Kind` 显式选模。以下是任务偏好，用户点名或同类实测更适合的可用模型用 `-Model` 覆盖。
@@ -27,7 +33,8 @@ description: 用户指定 CodeBuddy 或判断代码、程序子任务适合外�
 所有工作区统一用 PowerShell 脚本从项目根目录直接调用已安装的 `@tencent-ai/codebuddy-code`（`codebuddy.cmd`），通过标准输入传中文任务。脚本会查找当前进程和用户 PATH 及默认 npm 全局目录，核对包名。找不到时报告入口问题，不回退到桌面版或 MCP。独立任务另开会话，返修带原 `-Resume`、相同项目和模型。明确写出任务、资料范围、产物、验收条件与禁止动作。
 
 ```powershell
-$dispatch = "$HOME\.codex\skills\codebuddy-delegate\scripts\dispatch.ps1"
+$codexRoot = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+$dispatch = Join-Path $codexRoot 'skills/codebuddy-delegate/scripts/dispatch.ps1'
 $route = & $dispatch -Project $PWD -Kind Check -Task '检查入口' -Preview | ConvertFrom-Json
 & $route.launcher --help | Select-String '^\s+--model\s'
 & $dispatch -Project $PWD -Kind Check -Task '只读核对 .gitmodules 的 Documents 路径，给出行号'

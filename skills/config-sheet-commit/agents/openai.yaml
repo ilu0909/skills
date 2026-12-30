@@ -1,4 +1,4 @@
 interface:
   display_name: "配置表 SVN 提交"
-  short_description: "核对配置表差异，通过 WorkBuddy 分项提交并回读 SVN 记录"
+  short_description: "核对配置表差异，按授权分项提交并回读 SVN 记录"
   default_prompt: "用 $config-sheet-commit 只读检查目标配置表的分支、状态和提交范围，拟一条中文备注。"

@@ -1,6 +1,6 @@
 ---
 name: config-sheet-commit
-description: 为 SVN DataSheets 配置表做差异检查，在用户要求提表时通过 WorkBuddy 专用 SVN 工具分项提交，并回读修订号、路径和中文备注。
+description: 核对 SVN DataSheets 工作副本、锁、表格差异和授权范围，按指定执行方分项提表，回读修订、路径与中文备注。
 ---
 
 # 配置表 SVN 提交
@@ -10,8 +10,8 @@ description: 为 SVN DataSheets 配置表做差异检查，在用户要求提表
 - 无人值守查远端时给 `svn status -u`、`svn log --xml`、`svn cat` 加 `--non-interactive`，并设置子进程超时。若交互式查询一直无输出，单独用非交互模式复核同一目标；仅在确认进程归属和命令行后结束本次卡住的只读查询。查不到远端状态不能当作文件无改动。
 
 - 读取工作区和实际工作副本的 `AGENTS.md`。记录目标分支、工作副本根目录、具体 `Data/DataSheets/` 下的 `.xlsx` 或 `.xlsm` 文件，以及要提交的 Sheet、ID、字段或变更目的。通过 `svn info` 核对仓库 URL，并按目标文件核对 `svn status` 与 `svn:needs-lock`。
-- 用户要求检查时只读核对。用户要求“提交”或“提表”时，沿用本次已明确的分支和文件，由 WorkBuddy 执行，Codex 验收。同一文件混有未授权改动时，先核实提交内容。导表按当次任务范围执行。
-- 多表核对锁时，逐表用 `svn proplist --xml <路径>` 检查是否有 `svn:needs-lock`。部分源表没有此属性，直接 `propget` 会返回 W200017 并中断批处理。用 `svn info --xml <路径>` 的 `entry/lock/owner` 核对本地锁归属，本机 SVN 不支持 `--show-item lock-owner`。另用 `svn status -u --non-interactive` 核实远端变化和锁状态。
+- 只查时保持只读。按项目授权确定改表人和提交人。当次要求仅本地或暂不提交时保留改动。同一文件含无关修改时先拆分和核实。导表与发布分别按授权执行。
+- 多表核对锁时，逐表用 `svn proplist --xml <路径>` 检查是否有 `svn:needs-lock`。部分源表没有此属性，直接 `propget` 会返回 W200017 并中断批处理。用 `svn info --xml <路径>` 的 `entry/lock/owner` 核对本地锁归属，不要依赖客户端的单字段输出。另用 `svn status -u --non-interactive` 核实远端变化和锁状态。
 
 ## 逐项检查配置表
 
@@ -36,7 +36,11 @@ description: 为 SVN DataSheets 配置表做差异检查，在用户要求提表
 3. 按项目要求运行范围守卫的检查模式，并单独确认本次目标表的变更状态和归属。项目要求通过守卫时，守卫不通过或检查入口不可用就报告原因。守卫输出的白名单可包含多人的其他改动，提交路径必须匹配当前单表。
 4. 每项变更绑定一个文件、一条中文备注和已核验版本的 SHA-256。备注写清功能与变更，例如「通用条件增加组队人数判断」。多张表分笔处理，每笔完成后再继续下一笔。
 
-## 通过 WorkBuddy 提表
+## 按执行方提表
+
+执行提交前重新核对文件哈希、SVN 状态和锁。使用项目提交守卫，限定本次验收过的路径。中文备注从无 BOM 的 UTF-8 文件读取，指定 `--encoding UTF-8`。哈希变化时重查逐项差异。超时或回执异常时先查远端日志，避免重复提交。
+
+### 明确指定 WorkBuddy 提交时
 
 使用[专用 SVN 工具运行步骤](references/workbuddy-svn.md)及随附的 [MCP 提交脚本](scripts/sheet_commit_mcp.py)。每笔生成独立配置，向 WorkBuddy 只提供一个已绑定目标的无参数提交工具。用 `NoDefer(...)` 显式加载工具，并通过 `--allowedTools` 授权。工具不可见时先检查加载参数；提交结果不明时先查 SVN 日志和工作副本。
 

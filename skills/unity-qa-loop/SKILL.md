@@ -1,6 +1,6 @@
 ---
 name: unity-qa-loop
-description: 用于 Unity 测试分支的功能验收、策划案和测试用例收集、自动选服与切服、大厅测试指令、BUG 日志上传核验、钉钉在线 BUG 表、按版本分工表自动分配修复人员及 Jira 辅助核对、Git 与 SVN 新提交监控、Jenkins 自动打版及更新重启后的回归。适合“按 BUG 表复测”“服务端提交了也要验”“有新提交就打版，打完继续跑”及双端联调、夜间持续测试。单纯画原型、查配置或写游戏代码时不用。
+description: 根据策划案和测试用例验收 Unity 功能，核对测试服与双端身份，复现并记录 BUG，按分工表分派，跟踪 Git、SVN 和 Jenkins 构建后复测。支持钉钉 BUG 表和 Jira 辅助核对。
 ---
 
 # Unity 测试与版本回归
@@ -28,7 +28,8 @@ description: 用于 Unity 测试分支的功能验收、策划案和测试用例
 - 用独立运行目录存本轮基线、队列、日志和截图。续跑沿用原目录，先查是否已有观察器和测试者。一个流水线只有一个触发者，一个 Unity 实例同一时刻由一个执行者控制，钉钉表串行写入。
 
 ```powershell
-$skill = Join-Path $HOME '.codex/skills/unity-qa-loop'
+$codexRoot = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+$skill = Join-Path $codexRoot 'skills/unity-qa-loop'
 $qaProfile = Join-Path $HOME '.codex/unity-qa-loop/profiles/my-test.json'
 $cfg = Get-Content -LiteralPath $qaProfile -Raw -Encoding UTF8 | ConvertFrom-Json
 $py = Join-Path $HOME '.codex/unity-qa-loop/.venv/Scripts/python.exe'
@@ -43,6 +44,12 @@ $run = Join-Path (Get-Location) ("output/QA_" + $cfg.branch + "_" + (Get-Date -F
 
 - 每次登录、切服或重启后，按[登录选服与大厅命令](references/test-commands.md)确认本轮有效服号。使用者新指定服号时自动在登录界面切换。使用者已手动切换时跟随实选，不用旧配置改回去。区分本轮验收服和构建目标。实际服、角色和用例不一致时暂停相关操作。
 - 前置条件需要时，在大厅的「请输入debug命令…」输入框逐条输入，点右侧 `Send`。回读实际变化。复现 BUG 后先按[BUG 日志上传](references/bug-logs.md)留存并确认上传批次，下一次启动覆盖之前处理。日志位置回填到原 BUG。
+
+## 记录每次复测的依据
+
+每条用例保留「用例编号、测试服、客户端构建、服务端版本、角色代号、操作、预期、实测、证据」。双端分别记录两边视角。结论用通过、失败、阻塞或未执行，缺版本或无法进入目标场景时写清阻塞点。
+
+例如修复已合入、测试服仍运行旧构建时，只登记修复修订和待部署状态。确认新构建生效后，复走原来的失败步骤，再检查相邻路径。离线回放通过和实机通过分别记录。
 
 ## 从首测到复测
 

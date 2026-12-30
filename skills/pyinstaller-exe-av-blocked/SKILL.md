@@ -19,8 +19,7 @@ description: 排查 PyInstaller 产物缺失、被隔离或运行旧代码的问
 
 ### 主脚本不在 PYZ 里
 
-PyInstaller 把**主脚本**（入口 .py）以 marshal 后的 code object 存在
-**CArchive 的 `s` / PYSOURCE 条目**里，PYZ 只放依赖模块。
+先在 CArchive 的 `s` 条目中定位入口脚本，再按需检查 PYZ 中导入的模块。
 只扫 PYZ 会得出「代码没打进去」的**错误结论**。
 
 ```python
@@ -28,7 +27,7 @@ import marshal
 from PyInstaller.archive.readers import CArchiveReader
 ca = CArchiveReader('<xxx.pkg> 或 <xxx.exe>')
 for name, ent in ca.toc.items():
-    if ent[4] != 's':        # 's' = PYSOURCE；'b'=binary, 'z'=zipped, 'm'=other
+    if ent[4] != 's':        # 仅检查入口脚本
         continue
     co = marshal.loads(ca.extract(name))
 ```
@@ -40,7 +39,7 @@ for name, ent in ca.toc.items():
 - **局部变量名** → `co_varnames`
 
 `refresh_ui`、`selected_keys` 这类**标识符在 co_consts 里根本不存在**，
-必须三个一起扫，否则会误判为「代码没打进去」。
+检查时同时看三处。
 
 ```python
 def walk_code(co, seen=None):
@@ -57,8 +56,14 @@ def walk_code(co, seen=None):
         if isinstance(n, str): yield n
 ```
 
-### 一定要带正向对照项
+### 怎样判断是否运行了新代码
 
-对照项 = **新旧版本都应有**的标记（如两个版本共有的函数名）。
-对照项命中 ⇒ 扫描逻辑有效；对照项都不命中 ⇒ 是扫描写错了，不是代码没打进去。
-没有对照项时，曾把「扫描 bug」误判成「打包失败」。
+对照旧包、新包和启动后的实际路径。选两个标记，一个是两版共有的函数名，另一个是本次新增的固定文本或函数名。对多个入口分别记录结果。
+
+| 检查结果 | 下一步 |
+| --- | --- |
+| 公共标记都找不到 | 先核对归档类型、脚本入口和解释器版本，暂不判断是否打入 |
+| 公共标记存在，新标记缺失 | 检查构建输入、spec 和资源清单，排除读到旧产物 |
+| 新标记存在，运行时仍是旧行为 | 核实实际进程、快捷方式、外置资源和重启状态 |
+
+静态标记只说明包内包含相应内容。用隔离数据复现目标操作后，再给运行结果。
