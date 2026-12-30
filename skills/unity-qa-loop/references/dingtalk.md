@@ -36,12 +36,18 @@ dws sheet range set-style --node $node --sheet-id $sid --range A1:G1 --font-weig
 
 ## 读写示例
 
+`resolve_owner.py` 只对只读超时再查一次，先 45 秒，第二次最多 75 秒。Windows 上 `sheet info`、`sheet csv-get` 优先通过 PowerShell 7 用同一程序和原参数重读。没有 PowerShell 7 时直接启动原程序重读。权限错误、截断、两次超时或结果不完整时停止写入，核对登录身份和原表，按实际需要缩小范围只读复查。复制、创建、清空、写入、授权或发送回执不明，先查实际结果，禁止盲目重试。
+
 1. `dws sheet info --node $node --sheet-id $sid --format json` 确认数据边界，按实际范围给 `$last` 赋值。先读完整编号列和目标行，不能因截断漏掉历史编号。`csv-get` 的 `[row=N]` 是行标，正文可能有引号、逗号、换行。检查 `success`、`hasMore`、`returnedRange` 和 `truncationReasons`。分段读或用 `+read` 处理超限。
 2. 相同功能、步骤和现象更新原编号。新问题复现后才新增，不能拿默认行为或无关旧 UI 凑数。代码与配置问题可登记，写明真实运行过的最小复现或有确定性证据的差异。纯怀疑留在本地待查。同一轮中已复现的问题保留进度。未证实、重复或用户明确排除的记录按当次清理范围操作。
-3. 每次写前重读该行 A:G，确认编号、现状、前值与拟写字段。有人已改时重新合并。新问题用 append，复测优先只改 D、F，勿用旧快照覆盖整行。先核对证据写入成功再改进度。响应不明、超时、权限失败先按编号查证。不得重复追加或扩大写入范围。
+3. 恢复读取后，先核对当前组织、账号、本轮表格 ID 和唯一 BUG 页签 ID。新增前读完整编号列，确认编号未占用，再回读预计追加行 A:G，确认七格都空。缺行、截断或一次查询超时都不能当空行。新增只 append 一次。复测按唯一编号重读整行，优先只改 D、F，先核对证据写入成功再改进度。有人已改时重新合并。
+4. 写入超时或回执不明，保留本次请求和已有回执，核对原账号的授权状态与表格 ID，再按编号找实际行，逐格核对 A:G 和证据。唯一且一致才记为已写。缺行、重复或内容冲突时标为待核实，禁止重发、换账号补写或覆盖他人改动。凭据只在本机使用。
 
 ```powershell
 dws sheet csv-get --node $node --sheet-id $sid --range "A1:G$last" --format json
+# 新增前单独核对预计追加行，确认七格均空。未读到完整区域就停。
+$next = [int]$last + 1
+dws sheet csv-get --node $node --sheet-id $sid --range "A$($next):G$next" --format json
 # 使用单行七列的二维字符串数组。追加一次后按编号回读 A:G，核对每格。
 $values = ConvertTo-Json -InputObject @(,@($id,$issue,$steps,$actual,$expected,'待处理',$owner)) -Compress
 dws sheet append --node $node --sheet-id $sid --values $values --format json

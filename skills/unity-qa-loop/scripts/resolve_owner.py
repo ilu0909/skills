@@ -30,6 +30,23 @@ def dws_program():
     raise ValueError("未找到钉钉 CLI 原生程序，请核对 npm 安装和 PATH")
 
 
+# 参数按 JSON 传入，不把表格链接或范围拼进脚本。仅启动原程序的两种只读查询。
+SHEET_READ = r"""
+$ErrorActionPreference = "Stop"
+$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
+if ($request[1] -cne "sheet" -or $request[2] -cnotin @("info","csv-get")) { exit 2 }
+$start = [Diagnostics.ProcessStartInfo]::new($request[0])
+$start.UseShellExecute = $false
+foreach ($arg in $request[1..($request.Count-1)]) { $start.ArgumentList.Add($arg) }
+$reader = [Diagnostics.Process]::Start($start)
+if (-not $reader.WaitForExit(68000)) {
+    $reader.Kill($true)
+    exit 124
+}
+exit $reader.ExitCode
+"""
+
+
 def dws(*args):
     env = {k:v for k,v in os.environ.items() if not k.startswith("UNITY_QA_")}
     cmd = [dws_program(), *args, "--format", "json"]
@@ -38,7 +55,15 @@ def dws(*args):
     # 只读超时可再开一次独立进程。写入由 fill 回读原行确认，不能重发。
     for timeout in (45,75):
         try:
-            raw = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=timeout)
+            fallback = (timeout==75 and args[:2] in (("sheet","info"),("sheet","csv-get"))
+                        and os.name=="nt" and shutil.which("pwsh.exe"))
+            if fallback:
+                raw = subprocess.run([fallback,"-NoProfile","-NonInteractive","-Command",SHEET_READ],
+                                     input=json.dumps(cmd).encode("ascii"),capture_output=True,
+                                     env=env,timeout=timeout)
+                require(raw.returncode!=124, "DWS 两次读取超时，核实账号和原表，缩小范围后只读复查")
+            else:
+                raw = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=timeout)
             break
         except subprocess.TimeoutExpired:
             if args[:2] not in reads:

@@ -170,6 +170,34 @@ class DeliveryTests(unittest.TestCase):
 
 
 class TimeoutTests(unittest.TestCase):
+    @patch.object(owner,"dws_program",return_value="dws.exe")
+    @patch.object(owner.os,"name","nt")
+    @patch.object(owner.shutil,"which",return_value="pwsh.exe")
+    @patch.object(subprocess,"run")
+    def test_sheet_timeout_preserves_original_read(self,run,which,program):
+        timeout=subprocess.TimeoutExpired("dws",45)
+        for verb in ("info","csv-get"):
+            args=["sheet",verb,"--node","示例 空格 & ?a=1","--sheet-id","demo"]
+            if verb=="csv-get":
+                args.extend(["--range","A7:G7"])
+            run.reset_mock()
+            run.side_effect=[timeout,subprocess.CompletedProcess([],0,b'{"result":{"ok":true}}')]
+            self.assertEqual(owner.dws(*args),{"ok":True})
+            first,second=run.call_args_list
+            self.assertEqual(second.args[0][0],"pwsh.exe")
+            self.assertEqual(json.loads(second.kwargs["input"]),first.args[0])
+            self.assertNotIn(args[3],second.args[0][-1])
+        run.reset_mock()
+        run.side_effect=[timeout,subprocess.CompletedProcess([],124)]
+        with self.assertRaisesRegex(ValueError,"两次读取超时"):
+            owner.dws("sheet","info")
+        self.assertEqual(run.call_count,2)
+        run.reset_mock()
+        run.side_effect=timeout
+        with self.assertRaises(subprocess.TimeoutExpired):
+            owner.dws("sheet","append")
+        self.assertEqual(run.call_count,1)
+
     @patch.object(owner,"dws_program",return_value="dws")
     @patch.object(subprocess,"run")
     def test_read_retry(self,run,program):
