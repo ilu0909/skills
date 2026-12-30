@@ -22,7 +22,7 @@
 
 ## 重启与实例绑定
 
-只对本次授权项目操作。先看 `ProjectSettings/ProjectVersion.txt`、工程路径、Unity 进程和编译状态，确认用户未在操作、未匹配、未实战、未处于结算采集中。保存测试证据，停止 Play 并核对场景是否有未保存修改。优先用当前接入的 Unity MCP 选择精确工程，`manage_editor` 的 stop 结束 Play，`manage_scene` 的 get_active 查 `isDirty`。场景有改动先保留。关闭目标编辑器窗口，等待该 PID 退出。按打版记录更新后再启动。停止 Play 或刷新脚本不能替代用户要求的完整重启。
+只对本次授权项目操作。先看 `ProjectSettings/ProjectVersion.txt`、工程路径、Unity 进程和编译状态，确认用户未在操作、未匹配、未实战、未处于结算采集中。保存测试证据，停止 Play 并核对场景是否有未保存修改。优先用当前接入的 Unity MCP 选择精确工程，`manage_editor` 的 stop 结束 Play，`manage_scene` 的 get_active 查 `isDirty`。场景有改动先保留。请求关闭目标编辑器窗口。若退出时报告布局保存失败，先核实窗口所属进程和主端状态。仅取消本轮隔离副本的布局保存报错，保留主端和其他未保存的改动。回查目标进程是否退出。按打版记录更新后再启动。停止 Play 或刷新脚本不能替代用户要求的完整重启。
 
 ```powershell
 Get-CimInstance Win32_Process -Filter "Name='Unity.exe'" | Select-Object ProcessId, ExecutablePath, @{Name='Project';Expression={if ($_.CommandLine -match '-projectPath\s+("[^"]+"|\S+)') { $Matches[1] }}}

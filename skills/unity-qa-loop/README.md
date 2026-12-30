@@ -1,5 +1,7 @@
 # Unity 功能验收工具包 · Windows 首次接入
 
+先按[通用功能清单](references/feature-cases.md)选择测试方式。由助手基于需求和测试用例填写清单和取证记录，不要求 QA 预先编写脚本。无需联机的功能可独立执行。
+
 **首次使用先准备策划案和测试用例。** 启动功能验收时助手会先问这两份材料。可以发文件、链接或路径，缺用例可按案补齐。换人、换机或指定新服时见[选服和命令](references/test-commands.md)，复现问题时见[日志上传和核验](references/bug-logs.md)。
 
 把整个 `unity-qa-loop` 目录放到 `~/.codex/skills/`（自定义安装时用 `CODEX_HOME` 下的 `skills`），保留 `SKILL.md`、`agents`、`assets`、`references` 和 `scripts` 的相对位置。重开会话，输入 `$unity-qa-loop`。下文按 PowerShell 7 编写。先运行本地检查，按本次工作补齐缺项。只核对修复人员可直接做第 1、3、4 步。

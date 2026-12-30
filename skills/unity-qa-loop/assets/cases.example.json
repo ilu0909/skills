@@ -1,0 +1,87 @@
+{
+  "feature": "仓库整理",
+  "round": "R1",
+  "version": "test-v2",
+  "cases": [
+    {
+      "id": "B-01",
+      "mode": "single",
+      "steps": "打开仓库并选择材料页，读取标题",
+      "expect": {
+        "标题": "材料"
+      },
+      "read": {
+        "标题": {
+          "control": "Bag/Tabs/Label"
+        }
+      }
+    },
+    {
+      "id": "B-02",
+      "mode": "config",
+      "steps": "核对背包初始容量与导出值",
+      "expect": {
+        "容量": 24
+      },
+      "read": {
+        "容量": {
+          "path": [
+            "bag",
+            "slots"
+          ]
+        }
+      }
+    },
+    {
+      "id": "B-03",
+      "mode": "server",
+      "steps": "容量已满时领取奖励，核对返回码和资产",
+      "expect": {
+        "code": "full",
+        "added": 0
+      }
+    },
+    {
+      "id": "B-04",
+      "mode": "multi",
+      "sides": [
+        "sender",
+        "receiver"
+      ],
+      "steps": "转赠一件材料后双方刷新背包",
+      "expect": {
+        "送方": -1,
+        "收方": 1
+      },
+      "read": {
+        "送方": {
+          "side": "sender",
+          "path": [
+            "delta"
+          ]
+        },
+        "收方": {
+          "side": "receiver",
+          "path": [
+            "delta"
+          ]
+        }
+      }
+    },
+    {
+      "id": "B-05",
+      "mode": "virtual",
+      "steps": "验证叠加上限前一件",
+      "lua": "5.1",
+      "module": "Inventory.lua",
+      "method": "remaining",
+      "args": [
+        99,
+        98
+      ],
+      "expect": {
+        "return": 1
+      }
+    }
+  ]
+}

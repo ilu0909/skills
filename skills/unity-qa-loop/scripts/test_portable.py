@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import Mock
 
 import dual_probe
+import feature_cases as cases
 import virtual_smoke
 
 
@@ -57,6 +58,113 @@ class PortableTests(unittest.TestCase):
         result = virtual_smoke.verify(19,15)
         self.assertEqual(result["checks"],30)
         self.assertEqual(result["versions"],["Lua 5.1","Lua 5.4"])
+
+
+class FeatureTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="功能 QA ")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.tag = dict(feature="物品合成",version="v2",round="R1")
+        self.spec = dict(self.tag,cases=[],notBefore="2026-01-02T00:00:00+08:00")
+        self.report = dict(self.tag,results={})
+
+    def add(self,key,mode,**kwargs):
+        row = dict(id=key,steps="合成一件",expect={"count":1},mode=mode,**kwargs)
+        self.spec["cases"].append(row)
+        item = dict(mode=mode,version="v2",phase="acceptance",at=self.spec["notBefore"],
+                    evidence="sample.json",actual={"count":1})
+        self.report["results"][key] = item
+        return item
+
+    def review(self):
+        return cases.review(self.spec,cases.plan(self.spec),self.report,self.root)
+
+    def test_priority_matches_only_previous_feature(self):
+        self.add("new","single")
+        self.add("again","server",old="T-1")
+        self.spec["sourceId"]="previous"
+        old = dict(sourceId="previous",cases=[{"编号":"T-1","进度":"已通过"}])
+        self.assertEqual([x["id"] for x in cases.plan(self.spec,old)],["again","new"])
+        with self.assertRaises(ValueError):
+            cases.plan(self.spec,dict(old,sourceId="unrelated"))
+        old["cases"].append({"编号":"T-2"})
+        with self.assertRaises(ValueError):
+            cases.plan(self.spec,old)
+
+    def test_single_server_config_and_multiple_roles(self):
+        for mode in ("single","server","config"):
+            self.add(mode,mode)
+        self.assertTrue(self.review()["all_verified"])
+        item = self.add("trade","multi",sides=["buyer","seller"])
+        item["evidence"]={"buyer":"a"}
+        self.assertEqual(self.review()["groups"]["阻塞"],["trade"])
+        item["evidence"]["seller"]="b"
+        self.assertTrue(self.review()["all_verified"])
+        item["actual"]={"count":True}
+        self.assertEqual(self.review()["differences"],{"trade":["count"]})
+
+    def test_preparation_is_separate(self):
+        x = self.add("claim","single")
+        x["at"]="2026-01-01T15:59:59Z"
+        self.assertEqual(self.review()["groups"]["仅准备"],["claim"])
+        x.update(at=self.spec["notBefore"],phase="preparation")
+        self.assertFalse(self.review()["all_verified"])
+        x["phase"]="acceptance"
+        self.spec["deployment"]="build-2"
+        self.assertEqual(self.review()["groups"]["阻塞"],["claim"])
+        x["deployment"]="build-2"
+        self.assertTrue(self.review()["all_verified"])
+        for change in (dict(feature="商城"),dict(round="R0"),dict(version="v1")):
+            with self.assertRaises(ValueError):
+                cases.review(self.spec,cases.plan(self.spec),dict(self.report,**change))
+        x["phase"]="virtual"
+        with self.assertRaises(ValueError):
+            self.review()
+
+    def test_actual_values_from_saved_output(self):
+        item = self.add("reward","config",read={"count":{"path":["items",0,"num"]}})
+        self.assertFalse(self.review()["all_verified"])
+        file = self.root/item["evidence"]
+        file.write_text('{"items":[{"num":2}]}',encoding="utf-8")
+        self.assertEqual(self.review()["groups"]["差异"],["reward"])
+        row = self.spec["cases"][0]
+        row.update(mode="single",read={"label":{"control":"Panel/Count"}},expect={"label":"2"})
+        item["mode"]="single"
+        data = dict(matches=[dict(path="Panel/Count",text="2")],limit_reached=False)
+        file.write_text(json.dumps(data),encoding="utf-8")
+        self.assertTrue(self.review()["all_verified"])
+        data["matches"]*=2
+        file.write_text(json.dumps(data),encoding="utf-8")
+        self.assertEqual(self.review()["groups"]["阻塞"],["reward"])
+
+    def test_virtual_independent_feature(self):
+        (self.root/"cost.lua").write_text("return {cost=function(n) return n*2 end}",encoding="utf-8")
+        for key,version,arg in (("A","5.1",1),("B","5.4",2),("C","5.4",2)):
+            self.add(key,"virtual",lua=version,module="cost.lua",method="cost",args=[arg])
+            self.spec["cases"][-1]["expect"]={"return":2}
+        self.spec["cases"][-1]["method"]="missing"
+        self.spec.pop("notBefore")
+        rows = cases.plan(self.spec)
+        result = cases.replay(self.spec,rows,self.root)
+        review = cases.review(self.spec,rows,result)
+        self.assertFalse(review["all_verified"])
+        self.assertEqual(review["groups"]["虚拟通过"],["A"])
+        self.assertEqual(review["groups"]["虚拟差异"],["B"])
+        self.assertEqual(review["groups"]["阻塞"],["C"])
+
+    def test_settings_without_game_or_bridge(self):
+        self.spec["feature"]=self.report["feature"]="语言设置"
+        self.add("language","single",read={"label":{"path":["window","heading"]}})
+        row = self.spec["cases"][0]
+        row.update(steps="切换语言后关闭并重新打开设置",expect={"label":"设置"})
+        file = self.root/"sample.json"
+        file.write_text(json.dumps({"window":{"heading":"设置"}}),encoding="utf-8")
+        self.assertTrue(self.review()["all_verified"])
+        file.write_text(json.dumps({"window":{"heading":"Settings"}}),encoding="utf-8")
+        self.assertEqual(self.review()["groups"]["差异"],["language"])
+        with self.assertRaises(ValueError):
+            cases.replay(self.spec,cases.plan(self.spec),self.root)
 
 
 if __name__ == "__main__":
