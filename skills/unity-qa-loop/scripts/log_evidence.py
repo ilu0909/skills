@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from watch_build import load, require
 
@@ -71,6 +72,86 @@ def evidence(project, out, case, action):
         state = "matched_not_uploaded"
     return dict(case=case, phase=state, count=len(files),
                 bytes=sum(row["bytes"] for row in files.values()))
+
+
+def location(url):
+    # 只接受文件或记录的稳定链接。不要把地址、签名或日志原文带到错误信息中。
+    require(isinstance(url,str) and not re.search(r"[\s\\#\x00-\x1f\x7f]",url), "日志链接格式不符")
+    page = urlsplit(url)
+    require(page.scheme in ("http","https") and page.hostname and "@" not in page.netloc
+            and "%" not in page.netloc, "不可使用凭据链接")
+    path = unquote(page.path,errors="strict")
+    parts = path.strip("/").split("/")
+    require(not re.search(r"(?i)%2f",page.path) and
+            all(re.fullmatch(r"[\w. ()-]+",x) and x not in (".","..") and
+                not re.search(r"(?i)^(token|access_token|auth|signature|session|key)(?:[._-]|$)",x)
+                for x in parts), "请核对日志记录路径")
+    query = parse_qsl(page.query,keep_blank_values=True)
+    require(not query or len(query)==1 and query[0][0] in ("id","recordId","fileId")
+            and re.fullmatch(r"[\w-]{1,80}",query[0][1]), "日志地址不得携带令牌或临时参数")
+    require(query or len(parts)>1 or bool(re.search(r"\.(log|txt)$",path)),
+            "不能使用查询首页")
+    return page,query[0][1] if query else parts[-1]
+
+
+def checked_link(portal, folder, bid, proof):
+    """核对原始留存、上传尝试和后台详情回读。仅在本地比较，不请求日志平台。"""
+    def when(value):
+        instant = dt.datetime.fromisoformat(value)
+        require(instant.utcoffset() is not None, "时间须包含时区")
+        return instant
+
+    record = proof["record"]
+    url = record["url"]
+    page,key = location(url)
+    base = urlsplit(portal)
+    require((base.scheme,base.hostname,base.port)==(page.scheme,page.hostname,page.port) and
+            not base.query and not base.fragment and "@" not in base.netloc
+            and url.rstrip("/")!=portal.rstrip("/") and record["resolvedUrl"]==url
+            and record["restricted"] is True and type(record["matches"]) is int
+            and record["matches"]==1 and record["issue"]==bid,
+            "请核实本问题唯一的受限后台详情")
+    require(plain(folder) and plain(folder/"manifest.json") and plain(folder/"upload.json"),
+            "需要同一批次的本地留存及上传回执")
+    manifest,upload = load(folder/"manifest.json"),load(folder/"upload.json")
+    files = manifest["files"]
+    name = record["name"]
+    require(manifest["case"]==upload["case"]==proof["batch"] and
+            record["projectVerified"] is True and record["deviceVerified"] is True and
+            upload["count"]==len(files) and upload["bytes"]==sum(x["bytes"] for x in files.values())
+            and name in files and batch(folder,active=True)==files==record["files"] and
+            type(record["bytes"]) is int and record["bytes"]==files[name]["bytes"]>0,
+            "核对批次、项目、设备、文件名、大小与留存摘要")
+    if record["kind"]=="file":
+        require(not page.query and key==name and
+                unquote(page.path)==unquote(base.path).rstrip("/")+"/"+name,
+                "文件必须来自获准的单一目录")
+    else:
+        require(record["kind"]=="record" and key==record["id"] and re.fullmatch(r"[\w-]{1,80}",key)
+                and unquote(page.path).startswith(unquote(base.path).rstrip("/")+"/"),
+                "链接未定位到后台回读的记录")
+    require(when(proof["start"])<=when(record["eventAt"])<=when(proof["end"])<=when(manifest["captured"])
+            <=when(upload["attempted_at"])<=when(record["uploadedAt"])<=when(upload["finished_at"]),
+            "复现、留存、上传及后台时间不一致")
+    event = proof["event"]
+    require(isinstance(event,str) and event.strip() and event==record["event"] and
+            not any(c in event for c in "\r\n"), "缺少匹配的特征事件")
+    with (folder/name).open("rb") as stream:
+        require(any(event.encode("utf-8") in line for line in stream), "原始日志缺少特征事件")
+    return url
+
+
+def checked_links(profile, proof):
+    try:
+        config = load(profile)
+        portal = config["log_portal"]
+        directory = config.get("log_directory",portal)
+        require(urlsplit(directory)[:2]==urlsplit(portal)[:2], "请核实日志目录来源")
+        return {bid:checked_link(directory if item["record"]["kind"]=="file" else portal,
+                                 proof.parent/item["folder"],bid,item)
+                for bid,item in load(proof).items()}
+    except (ValueError,KeyError,TypeError,AttributeError,OSError,OverflowError):
+        raise ValueError("LOG地址未核验，检查私有配置、留存批次、后台记录和两个时段") from None
 
 
 def main():

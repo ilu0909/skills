@@ -2,11 +2,32 @@
 
 每次开测先核对策划案和用例。重启前按[BUG 日志](bug-logs.md)保留原批次，重启后按[选服和大厅命令](test-commands.md)绑定本轮服号和测试角色。不同测试者、双端和不同服分开留证。
 
+## 多端启动和退出
+
+同机单开或多开都可能遇到快捷键、布局文件占用。按工程逐一启动，等上一端的导入、编译、布局和桥接稳定再开下一端。各端独立记录工程、启动时间、PID、端口及日志。禁止桌面模拟的工程仅用已开放的桥接和编辑器接口。不能通过桌面点击、模拟键鼠或窗口消息处理弹窗。
+
+`dual_probe.py` 的 `--serial` 按传入顺序逐端核查 AIBridge、MCP、活动场景和脚本重载。沿用配对文件中的 `project`、`pid`、`port`，第三端按同样格式增加 C。下面每行对应一个独立步骤。脚本不启动、关闭或操作任何窗口。
+
+```powershell
+# A 已就绪，再决定是否启动 B。B 启动后重查 A、B，通过才启动 C。
+& $py -B -X utf8 "$skill/scripts/dual_probe.py" --pair $pair --serial A
+if ($LASTEXITCODE) { throw '先查 A' }
+# B 完成初始化后执行
+& $py -B -X utf8 "$skill/scripts/dual_probe.py" --pair $pair --serial A B
+if ($LASTEXITCODE) { throw '先查 A、B' }
+# C 也已就绪后执行
+& $py -B -X utf8 "$skill/scripts/dual_probe.py" --pair $pair --serial A B C
+# 已确认没有人在操作、目标端已停 Play 后，单独检查 C 端全部已加载场景
+& $py -B -X utf8 "$skill/scripts/dual_probe.py" --pair $pair --serial A B C --before-close C
+```
+
+退出也逐端进行。检查失败、场景未保存、资源编辑未保存或有人接手时保留现场。正常关闭前再次确认，退出后核实目标 PID 和监听端口已释放、其余端仍正常，再按实际在用端列表继续。若有 `ShortcutIntegration`、`Default copy.shortcut` 共享冲突或退出保存布局报错，先查窗口所属 PID、日志和文件是否释放，保留用户原布局。不得删除快捷键、布局或锁文件。即使单开也要等共享冲突解除。仅当启动场景未改动、未登录、已停 Play，MCP 可用而桥接未恢复时，向该实例请求一次 `refresh_unity(scope="scripts", compile="request", wait_for_ready=false)`，等重载后回查两种接口。
+
 ## 通用工具策略
 
 游戏内优先用工程 AIBridge，编辑器、播放和场景优先用 Unity MCP。两者可独立使用，也可结合命令行、API 和日志验证。
 
-需要操作可见窗口时，可自动切换到已接入的 Computer Use。切换前核对实例、账号和已有回执，确认同一操作没有其他执行者。
+需要操作可见窗口时，项目允许才可自动切换到已接入的 Computer Use。切换前核对实例、账号和已有回执，确认同一操作没有其他执行者。
 
 各步骤沿用本轮授权范围。
 

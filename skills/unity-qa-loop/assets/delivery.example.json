@@ -63,8 +63,9 @@
         {"type":"CONVERSATION","id":"example-group","roleId":"EDITOR"}
       ]
     },
+    "ownerDropdown": null,
     "dropdown": {
-      "column": "G",
+      "column": "H",
       "first": 2,
       "last": 5,
       "continuous": true,

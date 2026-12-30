@@ -9,7 +9,7 @@ import subprocess
 import urllib.parse as url
 import urllib.request as http
 
-from audit_sheet import HEADER, PROGRESS, image_value, parse_reply, raw_image
+from audit_sheet import HEADER, PROGRESS, image_value, parse_reply, raw_image, raw_log
 from watch_build import NoRedirect, load, require
 
 
@@ -258,32 +258,39 @@ def screenshot(target, n):
     return raw_image(reply,n)
 
 
+def log_address(target, n):
+    reply = dws("sheet","range","read",*target,"--range",f"F{n}:F{n}","--value-render-option","raw_value")
+    return raw_log(reply,n)
+
+
 def fill(target, bug, problem, value, identity):
-    # 版本分工表仍查 A:G。只在本轮八列 BUG 表补 H，旧表永不写入。
-    rows = rows_of(target,"H")
-    require(rows.get(1)==HEADER, "目标须为八列 BUG 表，七列旧表只读")
+    # 版本分工表仍查 A:G。只在本轮九列 BUG 表补 I，旧表永不写入。
+    rows = rows_of(target,"I")
+    require(rows.get(1)==HEADER, "目标须为九列 BUG 表，七、八列旧表只读")
     hits = [n for n,row in rows.items() if row[0] == bug]
     require(len(hits)==1 and hits[0]>1, "BUG 编号不唯一或不存在")
     n = hits[0]
     before = rows[n]
-    require(len(before)==len(HEADER) and before[1]==problem and before[6] in PROGRESS[:-1],
-            "请核对问题标题和 G 列进度")
-    if before[7]:
+    require(len(before)==len(HEADER) and before[1]==problem and before[7] in PROGRESS[:-1],
+            "请核对问题标题和 H 列进度")
+    if before[8]:
         return dict(bug=bug, written=False, reason="已有修复人员，保留原值")
     image = screenshot(target,n)
     require(not before[2] or (image and image_value(before[2])), "截图格与原始回读不符，请核实")
-    require(account()==identity and read_part(target,1,1,"H")[1]==HEADER
-            and read_part(target,n,n,"H")[n]==before, "账号、表头或原行已变化，重新核对")
+    log = log_address(target,n)
+    require(log[0]==before[5], "日志地址与原始回读不符，请核实")
+    require(account()==identity and read_part(target,1,1,"I")[1]==HEADER
+            and read_part(target,n,n,"I")[n]==before, "账号、表头或原行已变化，重新核对")
     try:
-        dws("sheet","range","update",*target,"--range",f"H{n}","--values",
+        dws("sheet","range","update",*target,"--range",f"I{n}","--values",
             json.dumps([[person(value)]],ensure_ascii=False))
     except (ValueError, subprocess.SubprocessError):
         # 写入回执丢失时只读核验，禁止补发。
         pass
-    require(account()==identity and read_part(target,n,n,"H")[n]==before[:7]+(value,)
-            and screenshot(target,n)==image,
+    require(account()==identity and read_part(target,n,n,"I")[n]==before[:8]+(value,)
+            and screenshot(target,n)==image and log_address(target,n)==log,
             "写入未确认，请人工核对原行，勿重复写")
-    return dict(bug=bug, written=True, cell=f"H{n}")
+    return dict(bug=bug, written=True, cell=f"I{n}")
 
 
 def main():

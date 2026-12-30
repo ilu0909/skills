@@ -201,6 +201,109 @@ class WatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 w.changes(self.p,self.base,dict(self.base,svn=15),None)
 
+    def monitor(self):
+        w.cycle(self.p,None,self.st,self.ci,self.save,lambda:True)
+
+    def mock_heads(self, svn_revision=12):
+        self.st["seen"].update({key:value*40 for key,value in self.base.items() if key!="svn"})
+        self.heads = self.st["seen"].copy()
+        self.rev = svn_revision
+        def read(*args,cwd):
+            key = next(k for k,v in self.p["repos"].items() if v==cwd)
+            if self.heads[key] is None:
+                raise w.subprocess.TimeoutExpired("git",35)
+            return self.heads[key]+"\trefs/heads/"+self.p["branch"]
+        def svn(project,*args):
+            if args[-1]=="relative-url":
+                return self.p["svn_relative"]
+            if self.rev is None:
+                raise w.subprocess.TimeoutExpired("svn",35)
+            if args[0]=="log":
+                return '<log><logentry revision="13"><author>dev</author><msg>change</msg></logentry></log>'
+            return str(self.rev)
+        for name,fn in (("run",read),("svn",svn),("git_inputs",lambda p,k,b,h,d,r:[h])):
+            hook=patch.object(w,name,side_effect=fn)
+            setattr(self,name+"_mock",hook.start())
+            self.addCleanup(hook.stop)
+
+    def test_timeout_on_svn_preserves_git_and_catches_up_once(self):
+        self.mock_heads(None)
+        with self.assertRaises(w.subprocess.TimeoutExpired):
+            w.heads(self.p)
+        for i in range(4):
+            self.heads["server"]=str(i)*40
+            self.monitor()
+        self.assertEqual(self.st["unavailable"]["svn"]["attempts"],4)
+        self.assertEqual(self.st["seen"]["svn"],12)
+        self.assertEqual(self.st["seen"]["server"],"3"*40)
+        self.assertEqual(len(self.st["pending"]["changes"]["server"]),4)
+        self.ci.submit.assert_not_called()
+        self.st=json.loads(json.dumps(self.st))
+        self.rev=13
+        self.monitor()
+        self.assertNotIn("unavailable",self.st)
+        self.assertEqual(self.st["ticket"]["changes"]["svn"],[13])
+        self.assertEqual(self.st["ticket"]["heads"]["svn"],13)
+        self.assertIn("13:13",self.svn_mock.call_args_list[-3].args)
+        self.monitor()
+        self.ci.submit.assert_called_once()
+
+    def test_git_timeout_does_not_lose_svn_or_other_git(self):
+        self.mock_heads(13)
+        self.heads.update(client=None,server="d"*40)
+        self.monitor()
+        self.assertEqual(self.st["seen"]["client"],"a"*40)
+        self.assertEqual(self.st["pending"]["changes"],{"server":["d"*40],"svn":[13]})
+        self.ci.submit.assert_not_called()
+        self.heads["client"]="e"*40
+        self.monitor()
+        self.assertEqual(self.st["ticket"]["changes"]["client"],["e"*40])
+        self.ci.submit.assert_called_once()
+
+    def test_timeout_in_history_and_second_check(self):
+        self.mock_heads(13)
+        self.heads["server"]="e"*40
+        read=self.svn_mock.side_effect
+        def fail_log(project,*args):
+            if args[0]=="log":
+                raise TimeoutError()
+            return read(project,*args)
+        self.svn_mock.side_effect=fail_log
+        self.monitor()
+        self.assertEqual(self.st["unavailable"]["svn"]["stage"],"history")
+        self.assertEqual(self.st["seen"]["svn"],12)
+        self.svn_mock.side_effect=[self.p["svn_relative"],"13",read(None,"log"),self.p["svn_relative"],TimeoutError()]
+        self.monitor()
+        self.assertEqual(self.st["unavailable"]["svn"]["stage"],"head")
+        self.assertEqual(self.st["seen"]["svn"],13)
+        self.ci.submit.assert_not_called()
+        self.svn_mock.side_effect=read
+        self.monitor()
+        self.ci.submit.assert_called_once()
+
+    def test_outage_preserves_ticket_and_external_build(self):
+        self.mock_heads(None)
+        self.st["ticket"]=dict(queue=27,changes={},heads=self.st["seen"])
+        self.monitor()
+        self.ci.locate.assert_called_once()
+        self.status["number"]=8
+        self.ci.locate.return_value=dict(number=8,building=False,result="SUCCESS")
+        self.monitor()
+        self.assertEqual(self.st["history"][0]["number"],8)
+        self.rev=13
+        self.monitor()
+        self.assertEqual(self.st["held"]["possible"],8)
+        self.ci.submit.assert_not_called()
+
+    def test_svn_wrong_branch_never_treated_as_source_timeout(self):
+        self.mock_heads()
+        self.svn_mock.side_effect=None
+        self.svn_mock.return_value="^/other"
+        with self.assertRaisesRegex(ValueError,"分支不同"):
+            self.monitor()
+        self.assertNotIn("unavailable",self.st)
+        self.ci.submit.assert_not_called()
+
     def test_timeout_restore_and_reconcile(self):
         self.heads["client"]="a1"
         self.ci.submit.side_effect=TimeoutError
@@ -572,7 +675,10 @@ class OwnerTests(unittest.TestCase):
                    5:("1","功能",self.key,self.name,"甲","乙","")}
         self.jira={"key":self.key,"fields":{"summary":self.name,"assignee":{"displayName":"乙"},
                                            "status":{"name":"开启"}}}
-        self.bug=("QA-07","显示不全","[图片]","复现","实际","预期","待处理","")
+        self.bug=("QA-07","显示不全","[图片]","复现","实际","https://logs.example.invalid/records/12","预期","待处理","")
+        log = patch.object(owner,"log_address",return_value=(self.bug[5],self.bug[5]))
+        self.log_address = log.start()
+        self.addCleanup(log.stop)
 
     def resolve(self,role="auto"):
         todo = owner.select(self.rows,"示例功能-",title=self.name)
@@ -662,15 +768,27 @@ class OwnerTests(unittest.TestCase):
              self.assertRaises(ValueError):
             owner.fill((),*self.bug[:2],"乙",1)
 
-    def test_fill_only_h_and_readback(self):
+    def test_fill_only_i_and_readback(self):
         with patch.object(owner,"rows_of",return_value={1:sheet.HEADER,3:self.bug}), \
              patch.object(owner,"screenshot",return_value=("pic",192,102)) as image, \
              patch.object(owner,"account",return_value=1), \
              patch.object(owner,"read_part",side_effect=[{1:sheet.HEADER},{3:self.bug},{3:self.bug[:-1]+("乙",)}]), \
              patch.object(owner,"dws") as write:
             self.assertTrue(owner.fill((),*self.bug[:2],"乙",1)["written"])
-            write.assert_called_once_with("sheet","range","update","--range","H3","--values",'[["乙"]]')
+            write.assert_called_once_with("sheet","range","update","--range","I3","--values",'[["乙"]]')
             self.assertEqual(image.call_count,2)
+            self.assertEqual(self.log_address.call_count,2)
+
+    def test_assignment_rechecks_log_even_when_csv_looks_unchanged(self):
+        for receipts,writes in (([("","")],0),([(self.bug[5],self.bug[5]),(self.bug[5],"other")],1)):
+            self.log_address.side_effect=receipts
+            with patch.object(owner,"rows_of",return_value={1:sheet.HEADER,3:self.bug}), \
+                 patch.object(owner,"screenshot",return_value=("pic",192,102)), \
+                 patch.object(owner,"account",return_value=1), \
+                 patch.object(owner,"read_part",side_effect=[{1:sheet.HEADER},{3:self.bug},{3:self.bug[:-1]+("乙",)}]), \
+                 patch.object(owner,"dws") as write,self.assertRaises(ValueError):
+                owner.fill((),*self.bug[:2],"乙",1)
+            self.assertEqual(write.call_count,writes)
 
     def test_empty_csv_cannot_hide_a_changed_screenshot(self):
         row=self.bug[:2]+("",)+self.bug[3:]
@@ -714,7 +832,7 @@ class OwnerTests(unittest.TestCase):
             write.assert_not_called()
 
     def test_legacy_sheet_and_header_drift_cannot_be_written(self):
-        for names in (sheet.LEGACY_HEADER,sheet.LEGACY_HEADER+("",)):
+        for names in (sheet.LEGACY_HEADER,sheet.LEGACY_HEADER+("",""),sheet.IMAGE_HEADER,sheet.IMAGE_HEADER+("",)):
             with patch.object(owner,"rows_of",return_value={1:names,3:self.bug}), \
                  patch.object(owner,"dws") as write,self.assertRaises(ValueError):
                 owner.fill((),*self.bug[:2],"乙",1)

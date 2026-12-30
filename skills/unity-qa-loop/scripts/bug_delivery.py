@@ -8,7 +8,8 @@ import re
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
-from audit_sheet import HEADER, LEGACY_HEADER, PROGRESS, bug_cells, cell_images, header, image_value
+from audit_sheet import (HEADER, IMAGE_HEADER, LEGACY_HEADER, PROGRESS, bug_cells, cell_images,
+                         header, image_value, log_cell)
 from watch_build import load, require
 
 
@@ -91,12 +92,16 @@ def regression(data, source):
             "重点回归清单必须来自同一功能旧表的完整导出")
     sh = book(source)
     names = header(sh)
-    images = cell_images(source) if names==HEADER else {}
+    images = cell_images(source) if names!=LEGACY_HEADER else {}
     rows = []
     for n in sorted({c.row for c in sh._cells.values() if c.row>1 and c.column<=len(names)}):
         row = bug_cells((sh.cell(n,i) for i in range(1,len(names)+1)),images)
         if any(row):
-            rows.append(dict(zip(names,row)))
+            item = dict(zip(names,row))
+            # 可定位地址仅随受限原始导出留存，不向清单或新表转抄旧链接。
+            if item.get("LOG地址"):
+                item["LOG地址"] = "见原表 F"+str(n)
+            rows.append(item)
     return dict(sourceId=data["source"]["id"],sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
                 cases=rows)
 
@@ -109,6 +114,8 @@ def compare_template(old, sh, last):
     row,col = coordinate_to_tuple(old.freeze_panes)
     # 冻结的是左侧原有字段。插在冻结区内时边界跟随原列右移。
     if names==LEGACY_HEADER and col>3:
+        col += 1
+    if names!=HEADER and col>6:
         col += 1
     require(sh.freeze_panes==get_column_letter(col)+str(row), "冻结位置改变")
     for name in ("defaultRowHeight","defaultColWidth","baseColWidth"):
@@ -124,7 +131,16 @@ def compare_template(old, sh, last):
     for col,dest in mapped.items():
         require(width(old,col)==width(sh,dest), HEADER[dest-1]+"列宽或隐藏范围改变")
     require(not width(sh,3)[1], "问题截图列不能隐藏")
+    require(not width(sh,6)[1], "LOG地址列不能隐藏")
+    def lists(sheet, col, n):
+        return [v.formula1 for v in sheet.data_validations.dataValidation
+                if v.type=="list" and sheet.cell(n,col).coordinate in v.cells]
     for n in range(1,last+1):
+        if n>1:
+            previous,actual = lists(old,len(names),n),lists(sh,len(HEADER),n)
+            require(bool(previous)==bool(actual),f"I{n} 修复人员列原有输入方式改变")
+            if previous and all(s and s.startswith('"') for s in previous):
+                require(previous==actual,f"I{n} 修复人员选项已变化")
         for col,dest in mapped.items():
             a,b = old.cell(n,col),sh.cell(n,dest)
             require(a.font==copy(b.font) and a.fill==copy(b.fill), f"{b.coordinate} 字体或颜色改变")
@@ -132,7 +148,7 @@ def compare_template(old, sh, last):
 
 
 def dropdown(item, last, column):
-    # 列由源表表头确定。副本必须按迁移后的 G 列单独回读。
+    # 列由源表表头确定。副本必须按迁移后的 H 列单独回读。
     rule = item["dropdown"]
     require(rule.get("column")==column, "进度下拉应在 "+column+" 列")
     require(rule["first"]==2 and rule["last"]>=last and rule.get("continuous") is True
@@ -141,6 +157,17 @@ def dropdown(item, last, column):
     require([o["value"] for o in options]==list(PROGRESS), "进度应为四档单选")
     require(all(re.fullmatch("#[0-9a-fA-F]{6}",o["color"]) for o in options), "进度颜色缺失")
     return [o["color"].lower() for o in options]
+
+
+def owner_dropdown(item, last, column):
+    rule = item.get("ownerDropdown") or {}
+    require(rule.get("column")==column and rule.get("first")==2 and rule.get("last",0)>=last
+            and rule.get("continuous") is True and rule.get("multi") is False,
+            "请核对 "+column+" 列修复人员下拉、覆盖范围和单选设置")
+    options = rule.get("options",[])
+    require(options and all(text(o.get("value")) and o["value"] not in PROGRESS for o in options)
+            and len({o["value"] for o in options})==len(options), "修复人员下拉选项缺失、重复或与进度混用")
+    return {o["value"]:o.get("color") for o in options}
 
 
 def check_members(data):
@@ -157,14 +184,14 @@ def check_members(data):
 
 
 def empty_table(sh, file, names):
-    allowed = {f"{c}1":(v,None,None,None) for c,v in zip("ABCDEFGH",names)}
+    allowed = {f"{c}1":(v,None,None,None) for c,v in zip("ABCDEFGHI",names)}
     require(content(sh)==allowed, "残留旧问题、备注、链接或公式")
     require(not sh._images and not sh._charts and not media(file), "副本中有旧附件或图表")
 
 
 def inspect_table(data, mode, file, source=None):
     sh = book(file)
-    require(header(sh)==HEADER, "七列旧表只读，须在新副本的 C 列插入问题截图")
+    require(header(sh)==HEADER, "七、八列旧表只读，须在新副本补齐 C 问题截图和 F LOG地址")
     item = data["target"]
     require(item.get("complete") is True and item.get("exportId")==item["id"],
             "须从同一表格完整回读并导出")
@@ -174,7 +201,8 @@ def inspect_table(data, mode, file, source=None):
     if mode!="reuse":
         require(item.get("empty") is True, "未完整确认表体和旁列为空")
         empty_table(sh,file,HEADER)
-    colors = dropdown(item,last,"G")
+    colors = dropdown(item,last,"H")
+    owners = owner_dropdown(item,last,"I") if item.get("ownerDropdown") else {}
     if mode=="copy":
         old = book(source)
         names = header(old)
@@ -182,8 +210,12 @@ def inspect_table(data, mode, file, source=None):
                           default=1), "检查范围未覆盖旧问题行")
         old_last = data["source"]["dropdown"]["last"]
         require(last>=old_last, "检查范围未覆盖模板进度列")
-        require(colors==dropdown(data["source"],old_last,"F" if names==LEGACY_HEADER else "G"),
+        require(colors==dropdown(data["source"],old_last,"ABCDEFGHI"[names.index("进度")]),
                 "四档下拉颜色与模板不一致")
+        require(bool(owners)==bool(data["source"].get("ownerDropdown")), "请保留原表修复人员的输入方式")
+        if owners:
+            prior = owner_dropdown(data["source"],old_last,"ABCDEFGHI"[names.index("修复人员")])
+            require(all(k in owners and owners[k]==v for k,v in prior.items()), "修复人员选项或颜色改变")
         compare_template(old,sh,last)
         check_members(data)
     rules = [v for v in sh.data_validations.dataValidation if v.type=="list"]
@@ -192,13 +224,15 @@ def inspect_table(data, mode, file, source=None):
         shot = sh.cell(n,3)
         require(not shot.hyperlink and (shot.coordinate in images or shot.value is None or
                 shot.data_type=="f" and image_value(str(shot.value))), f"C{n} 应留空或插入单元格图片")
-        f = sh.cell(n,7)
+        log_cell(sh.cell(n,6))
+        f = sh.cell(n,8)
         require((f.alignment.horizontal,f.alignment.vertical)==("center","center"),
-                f"G{n} 未水平垂直居中")
-        require(all(sh.cell(n,i).alignment.wrap_text for i in (2,4,5,6)), f"第 {n} 行正文未换行")
+                f"H{n} 未水平垂直居中")
+        require(all(sh.cell(n,i).alignment.wrap_text for i in (2,4,5,7)), f"第 {n} 行正文未换行")
         for rule in rules:
-            if all(t in (rule.formula1 or "") for t in PROGRESS):
-                require(not any(f"{col}{n}" in rule.cells for col in "CFH"), "进度下拉仍占用其他列")
+            column = "H" if all(t in (rule.formula1 or "") for t in PROGRESS) else "I"
+            require(not any(f"{col}{n}" in rule.cells for col in "ABCDEFGHI" if col!=column),
+                    "进度和修复人员下拉应分别位于 H 和 I")
 
 
 def group_check(data, mode, node, sent):
@@ -280,9 +314,11 @@ def check(data, stage, file=None, source=None, archive=None, outcomes=None):
                 "复制后须完整回读副本，核对导出来源")
         old,sh = book(source),book(file)
         if stage=="before-insert":
-            require(header(old)==header(sh)==LEGACY_HEADER, "仅允许七列模板的未扩列副本插 C")
-            empty_table(sh,file,LEGACY_HEADER)
-            return dict(result,insertBefore="C",length=1)
+            names = header(sh)
+            require(header(old)!=HEADER and len(header(old))<=len(names)<len(HEADER),
+                    "只允许在七、八列模板的新副本中依次补缺列")
+            empty_table(sh,file,names)
+            return dict(result,insertBefore="C" if names==LEGACY_HEADER else "F",length=1)
         require(content(old)==content(sh) and media(source)==media(file) and cell_images(source)==cell_images(file),
                 "副本与旧表内容或图片不同，先核对并发修改")
         return dict(result,columns=len(header(old)))

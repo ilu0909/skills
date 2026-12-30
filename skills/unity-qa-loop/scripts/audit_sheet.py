@@ -12,8 +12,12 @@ import re
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
-HEADER = ("编号", "问题", "问题截图", "复现步骤", "实际表现", "预期表现", "进度", "修复人员")
-LEGACY_HEADER = HEADER[:2]+HEADER[3:]
+from log_evidence import checked_links, location
+
+HEADER = ("编号", "问题", "问题截图", "复现步骤", "实际表现", "LOG地址", "预期表现", "进度", "修复人员")
+IMAGE_HEADER = HEADER[:5]+HEADER[6:]
+LEGACY_HEADER = IMAGE_HEADER[:2]+IMAGE_HEADER[3:]
+HEADERS = (HEADER,IMAGE_HEADER,LEGACY_HEADER)
 PROGRESS = ("待处理", "修复中", "待复测", "已通过")
 
 
@@ -23,11 +27,10 @@ def cells(values):
 
 def header(sh):
     names = cells(sh.cell(1,i).value for i in range(1,len(HEADER)+1))
-    if names==HEADER:
-        return HEADER
-    if names[:7]==LEGACY_HEADER:
-        return LEGACY_HEADER
-    raise ValueError("BUG 表头不符，核对 C 列问题截图、G 列进度和 H 列修复人员")
+    for layout in HEADERS:
+        if names[:len(layout)]==layout:
+            return layout
+    raise ValueError("BUG 表头不符，核对 C 列问题截图、F 列 LOG地址、H 列进度和 I 列修复人员")
 
 
 def image_value(value):
@@ -106,31 +109,70 @@ def bug_cells(row, images):
     return cells("[图片]" if c.coordinate in images else c.value for c in row)
 
 
-def raw_image(raw, n):
-    """核对单格 raw_value 回执。缺范围、失败或未知富文本一律不视为空位。"""
+def raw_cell(raw, n, column):
+    """核对单格 raw_value 回执。缺范围、失败或未知类型一律不视为空位。"""
     if not isinstance(raw,dict):
-        raise ValueError("无有效的截图回执")
+        raise ValueError("无有效单格回执")
     obj = raw.get("result",raw.get("data",raw))
     for item in (raw,obj):
         if (not isinstance(item,dict) or item.get("ok") is False or item.get("success") is False
                 or item.get("complete") is False or item.get("failures") or item.get("error")
                 or item.get("hasMore") or item.get("truncationReasons")):
-            raise ValueError("截图单格回读不完整")
-    area = f"C{n}:C{n}"
+            raise ValueError("单格回读不完整")
+    area = f"{column}{n}:{column}{n}"
     matrix = obj.get("cells")
-    if (obj.get("rowIndices")!=[n] or obj.get("colIndices")!=["C"]
-            or obj.get("returnedRange",area) not in (area,f"C{n}")
+    if (obj.get("rowIndices")!=[n] or obj.get("colIndices")!=[column]
+            or obj.get("returnedRange",area) not in (area,f"{column}{n}")
             or not isinstance(matrix,list) or len(matrix)!=1
             or not isinstance(matrix[0],list) or len(matrix[0])!=1):
-        raise ValueError("截图位置与请求不符 "+area)
+        raise ValueError("单格位置与请求不符 "+area)
     cell = matrix[0][0]
-    if not isinstance(cell,dict) or cell.get("formula") or cell.get("hyperlink"):
+    if not isinstance(cell,dict) or cell.get("formula"):
+        raise ValueError("单格含公式或类型不明，保留原内容")
+    if not cell.get("richText") and not cell.get("hyperlink") and cell.get("value") in (None,"") and not set(cell)-{
+            "value","richText","formula","hyperlink","dataValidation","cellStyles","style","cellStyle"}:
+        return None
+    return cell
+
+
+def log_label(value):
+    # CSV 只保留显示文字。不得据此认定已经收到日志或猜测目标链接。
+    return isinstance(value,str) and re.fullmatch(
+        r"查看日志(?:\s*·\s*[\d./: -]{4,24}(?:[（(][A-Z]端[）)])?)?",value) and not re.search(r"\d{7}",value)
+
+
+def raw_log(raw, n):
+    cell = raw_cell(raw,n,"F")
+    if cell is None:
+        return "",""
+    display = cell.get("value")
+    link = cell.get("hyperlink")
+    if isinstance(link,dict):
+        link = link.get("link") or link.get("url") or link.get("target")
+    rich = cell.get("richText")
+    if rich:
+        parts = rich.get("texts") if isinstance(rich,dict) else None
+        if (cell.get("hyperlink") or not isinstance(parts,list) or len(parts)!=1 or not isinstance(parts[0],dict)
+                or parts[0].get("type")!="link" or parts[0].get("subType","path")!="path"
+                or display not in (None,"",parts[0].get("text"))):
+            raise ValueError("请核实唯一日志链接与显示文字")
+        display,link = parts[0].get("text"),parts[0].get("link")
+    if not link and not rich and not cell.get("hyperlink"):
+        link = display
+    if not display or not link or display!=link and not log_label(display):
+        raise ValueError("日志格内容或链接不明，禁止覆盖")
+    location(link)
+    return display,link
+
+
+def raw_image(raw, n):
+    cell = raw_cell(raw,n,"C")
+    if cell is None:
+        return None
+    if cell.get("hyperlink"):
         raise ValueError("截图格类型不明，保留原内容")
     rich = cell.get("richText") or {}
     texts = rich.get("texts") if isinstance(rich,dict) else None
-    if not rich and cell.get("value") in (None,"") and not set(cell)-{
-            "value","richText","formula","hyperlink","dataValidation","cellStyles","style","cellStyle"}:
-        return None
     if (not isinstance(texts,list) or len(texts)!=1 or not isinstance(texts[0],dict)
             or texts[0].get("type")!="image"):
         raise ValueError("截图格含未知内容，禁止覆盖")
@@ -147,8 +189,8 @@ def raw_image(raw, n):
 
 def check_image(file, rows, bid, raw, original=None, before=None):
     hits = [i for i,row in rows.items() if i>1 and row[0]==bid]
-    if rows.get(1)!=HEADER or len(hits)!=1:
-        raise ValueError("需八列表及唯一问题编号")
+    if rows.get(1) not in (HEADER,IMAGE_HEADER) or len(hits)!=1:
+        raise ValueError("需要问题截图列及唯一问题编号")
     n = hits[0]
     proof = raw_image(raw,n)
     if before is not None and proof!=raw_image(before,n):
@@ -162,11 +204,11 @@ def check_image(file, rows, bid, raw, original=None, before=None):
 
 
 def parse_reply(raw, area):
-    """分工表和旧 BUG 表读 A:G，本轮 BUG 表读 A:H。按请求范围核实完整列。"""
-    match = re.fullmatch(r"A([1-9]\d*):([GH])([1-9]\d*)", area)
+    """分工表读 A:G，BUG 表按实际表头读 A:G、A:H 或 A:I。"""
+    match = re.fullmatch(r"A([1-9]\d*):([GHI])([1-9]\d*)", area)
     if not match or int(match[1])>int(match[3]):
-        raise ValueError("需要 A:G 或 A:H 的连续范围")
-    columns = list("ABCDEFGH" if match[2]=="H" else "ABCDEFG")
+        raise ValueError("需要 A:G、A:H 或 A:I 的连续范围")
+    columns = list("ABCDEFGHI"[:ord(match[2])-ord("A")+1])
     if raw.get("ok") is False:
         raise ValueError("钉钉读取失败")
     if (raw.get("success") is False or raw.get("complete") is False or raw.get("failures")
@@ -202,15 +244,26 @@ def parse_reply(raw, area):
 def read_csv_reply(file):
     raw = json.loads(file.read_text(encoding="utf-8-sig"))
     area = raw.get("result", raw.get("data", raw)).get("returnedRange","")
-    if not re.fullmatch(r"A1:[GH]\d+", area):
-        raise ValueError("需要完整的 A1:H末行 回读，旧表只读 A1:G末行")
+    if not re.fullmatch(r"A1:[GHI]\d+", area):
+        raise ValueError("需要完整的 A1:I末行 回读，旧表只读 A1:G末行或 A1:H末行")
     result = parse_reply(raw, area)
-    if result.get(1) not in (HEADER,LEGACY_HEADER):
+    if result.get(1) not in HEADERS:
         raise ValueError("回读行号或表头不符")
     return {n:r for n,r in result.items() if any(r)}
 
 
-def read_excel(file):
+def log_cell(cell):
+    if cell.value is None and not cell.hyperlink:
+        return ""
+    url = cell.hyperlink.target if cell.hyperlink else cell.value
+    if (cell.data_type=="f" or cell.hyperlink and cell.hyperlink.location or
+            url!=cell.value and not log_label(cell.value)):
+        raise ValueError("LOG地址不得使用公式或与显示内容不一致的链接")
+    location(url)
+    return url
+
+
+def read_excel(file, log_targets=None):
     from openpyxl import load_workbook
     w = load_workbook(file, data_only=False)
     try:
@@ -220,17 +273,24 @@ def read_excel(file):
         rows, issues = {}, []
         rules = sh.data_validations.dataValidation
         names = header(sh)
-        images = cell_images(file) if names==HEADER else {}
+        images = cell_images(file) if names!=LEGACY_HEADER else {}
         if any(sh.cell(1, i).value for i in range(len(names)+1, sh.max_column+1)):
             issues.append("表头存在额外列")
         for n, row in enumerate(sh.iter_rows(min_col=1, max_col=len(names)), 1):
             data = bug_cells(row,images)
+            if n>1 and names==HEADER:
+                try:
+                    url = log_cell(row[5])
+                    if log_targets is not None:
+                        log_targets[n] = url
+                except ValueError:
+                    issues.append(f"F{n} 请核对受限日志链接")
             if not any(data):
                 continue
             rows[n] = data
             if n == 1:
                 continue
-            if names==HEADER and (row[2].hyperlink or data[2] and row[2].coordinate not in images and
+            if names!=LEGACY_HEADER and (row[2].hyperlink or data[2] and row[2].coordinate not in images and
                                   (row[2].data_type!="f" or not image_value(data[2]))):
                 issues.append(f"C{n} 请核对单元格图片，不写文本或链接")
             f = row[names.index("进度")]
@@ -239,19 +299,20 @@ def read_excel(file):
             options = [v.formula1 for v in rules if v.type=="list" and f.coordinate in v.cells]
             if not options or not any(all(s in (v or "") for s in PROGRESS) for v in options):
                 issues.append(f"{f.coordinate} 请核对四档下拉或引用范围")
-            if names==HEADER and any(v.type=="list" and all(s in (v.formula1 or "") for s in PROGRESS)
-                                     and any(f"{c}{n}" in v.cells for c in "CFH") for v in rules):
-                issues.append(f"第 {n} 行进度下拉应只在 G 列")
+            if any(v.type=="list" and all(s in (v.formula1 or "") for s in PROGRESS)
+                   and any(c.coordinate in v.cells for c in row if c!=f) for v in rules):
+                issues.append(f"第 {n} 行进度下拉应只在 {f.column_letter} 列")
         return rows, issues
     finally:
         w.close()
 
 
-def audit(rows, owners=(), ids=()):
+def audit(rows, owners=(), ids=(), links=None, raw_logs=None, log_targets=None):
     index, issues, total, queue = {}, [], Counter(), []
     names = rows.get(1)
-    if names not in (HEADER,LEGACY_HEADER):
+    if names not in HEADERS:
         raise ValueError("需按实际表头区分本轮表与旧表")
+    pending = []
     for n, row in sorted(rows.items()):
         if n == 1:
             continue
@@ -262,6 +323,19 @@ def audit(rows, owners=(), ids=()):
         shot = fields.get("问题截图")
         if shot and not image_value(shot):
             issues.append(f"C{n} 仅允许留空或单元格图片")
+        display = fields.get("LOG地址")
+        if display:
+            try:
+                if not log_label(display):
+                    location(display)
+            except ValueError:
+                issues.append(f"F{n} 仅允许留空或受限日志链接")
+            if links is None:
+                pending.append(bid)
+            elif not matching_log(n,display,links.get(bid),(raw_logs or {}).get(bid),log_targets):
+                issues.append(f"F{n} 与后台、单格或导出记录不一致")
+        elif names==HEADER and links is not None and bid in links:
+            issues.append(f"F{n} 有核验记录但未读到日志链接")
         if not all(fields[k] for k in LEGACY_HEADER) or status not in PROGRESS:
             issues.append(f"第 {n} 行缺字段或进度非法")
         if bid in index:
@@ -272,17 +346,31 @@ def audit(rows, owners=(), ids=()):
             queue.append({"id":bid,"row":n,"status":status})
     if set(ids)-index.keys():
         issues.append("指定编号未找到 "+", ".join(sorted(set(ids)-index.keys())))
+    if links is not None and (names!=HEADER or set(links)-index.keys()):
+        issues.append("日志回执与本轮九列表的编号不匹配")
     return {"count":sum(total.values()),"status":dict(total),"candidates":queue,"issues":issues,
-            "legacy_read_only":names==LEGACY_HEADER}
+            "legacy_read_only":names!=HEADER,"logs_pending":pending}
 
 
 def same_row(exported, reply):
     if exported==reply:
         return True
     # 仅对导出明确为单元格图片、CSV 无法表达原图片的情形兼容。
-    return bool(exported and reply and len(exported)==len(reply)==8 and
+    return bool(exported and reply and len(exported)==len(reply) in (8,9) and
                 exported[:2]==reply[:2] and exported[3:]==reply[3:] and image_value(exported[2])
                 and reply[2] in ("","[图片]","[image]","[Image]"))
+
+
+def matching_log(n, display, expected, raw, targets):
+    if not expected:
+        return False
+    if raw is None:
+        return targets is None and display==expected
+    try:
+        text,url = raw_log(raw,n)
+    except ValueError:
+        return False
+    return text==display and url==expected and targets is not None and targets.get(n)==url
 
 
 def main():
@@ -295,10 +383,15 @@ def main():
     ap.add_argument("--image-raw",type=Path,help="C 单格 range read 的 raw_value 回执")
     ap.add_argument("--image-before",type=Path,help="回填前同一格的回执，用于核实原图未变")
     ap.add_argument("--original",type=Path,help="按本轮原图字节核对导出图片")
+    ap.add_argument("--profile",type=Path,help="含获准日志后台入口的本机配置")
+    ap.add_argument("--log-proof",type=Path,help="本轮按编号整理的私有后台详情回执")
+    ap.add_argument("--log-id",help="对照单条日志回执，检查导出与回读中的 F 格")
+    ap.add_argument("--log-raw",type=Path,help="F 单格 range read 的 raw_value 回执")
     args = ap.parse_args()
     if not args.xlsx and not args.reply:
         ap.error("至少使用 --xlsx 或 --reply")
-    rows, warnings = read_excel(args.xlsx) if args.xlsx else ({},[])
+    targets = {} if args.xlsx else None
+    rows, warnings = read_excel(args.xlsx,targets) if args.xlsx else ({},[])
     image = None
     if args.image_id or args.image_raw or args.image_before or args.original:
         if not (args.xlsx and args.image_id and args.image_raw):
@@ -314,7 +407,26 @@ def main():
                 if not same_row(rows.get(n),snapshot.get(n)):
                     warnings.append(f"第 {n} 行快照不一致，请回读后再写")
         rows = snapshot
-    out = audit(rows, args.owner, args.id)
+    if (bool(args.profile)!=bool(args.log_proof) or bool(args.log_raw)!=bool(args.log_proof)
+            or (args.log_id or args.log_raw) and not (args.xlsx and args.reply and args.log_proof)):
+        ap.error("核实日志需要 --profile、--log-proof、--xlsx、--reply 和 --log-raw")
+    links = checked_links(args.profile,args.log_proof) if args.log_proof else None
+    raw = json.loads(args.log_raw.read_text(encoding="utf-8-sig")) if args.log_raw else None
+    if args.log_raw and not isinstance(raw,dict):
+        ap.error("核实日志需要原始单格回执或按编号整理的回执对象")
+    out = audit(rows,args.owner,args.id,links if not args.log_id else None,raw,targets)
+    if args.log_id:
+        hits = [n for n,r in rows.items() if n>1 and r[0]==args.log_id]
+        if rows[1]!=HEADER or len(hits)!=1 or args.log_id not in links:
+            ap.error("需九列表、唯一问题编号和对应日志回执")
+        n = hits[0]
+        actual = rows[n][5]
+        matched = matching_log(n,actual,links[args.log_id],raw,targets)
+        if matched:
+            out["logs_pending"].remove(args.log_id)
+        elif actual or targets.get(n)!="" or raw_log(raw,n)!=("",""):
+            warnings.append(f"F{n} 原始回执、导出或记录不符，禁止覆盖")
+        out["log"] = dict(cell=f"F{n}",present=bool(actual),matched=matched)
     if image:
         out["image"] = image
     out["issues"].extend(warnings)
@@ -325,4 +437,7 @@ def main():
 
 
 if __name__=="__main__":
-    main()
+    try:
+        main()
+    except ValueError as exc:
+        raise SystemExit(str(exc))

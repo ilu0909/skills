@@ -59,6 +59,56 @@ class PortableTests(unittest.TestCase):
         self.assertEqual(result["checks"],30)
         self.assertEqual(result["versions"],["Lua 5.1","Lua 5.4"])
 
+    def test_serial_three_instances_and_secondary_dirty_scene(self):
+        project = self.root/"客户端 C"
+        (project/"Assets").mkdir(parents=True)
+        (project/"ProjectSettings").mkdir()
+        (project/"ProjectSettings"/"ProjectVersion.txt").write_text("test",encoding="utf-8")
+        self.spec["C"] = dict(project=project.name,pid=3,port=18002)
+        for key in ("pid","port","project"):
+            before = self.spec["C"][key]
+            self.spec["C"][key]=self.spec["A"][key]
+            with self.assertRaises(ValueError):
+                dual_probe.pair(self.config,self.spec,("A","B","C"))
+            self.spec["C"][key]=before
+        clients = dual_probe.pair(self.config,self.spec,("A","B","C"))[1]
+        calls = []
+        scenes = [True,False,True,False]
+        def read(key,op="status",**args):
+            calls.append(key)
+            if op=="cs":
+                return 2 if args["path"].endswith(".sceneCount") else False
+            if op=="batch":
+                self.assertEqual(len(args["ops"]),4)
+                return [dict(ok=True,data=x) for x in scenes]
+            self.assertEqual(op,"status")
+            return dict(scene="Boot",port=clients[key].port,playing=key!="C",paused=False,compiling=False)
+        for key,u in clients.items():
+            u.bridge = lambda *a,k=key,**kw:read(k,*a,**kw)
+            u.scene = Mock(return_value=dict(name="Boot",isLoaded=True,isDirty=False))
+        result = dual_probe.serial(clients,"C")
+        self.assertEqual(calls,sorted(calls))
+        self.assertTrue(result["C"]["checked_for_close"])
+        self.assertFalse(result["A"]["checked_for_close"])
+        scenes[3]=True
+        with self.assertRaisesRegex(ValueError,"未保存"):
+            dual_probe.serial(clients,"C")
+        with self.assertRaisesRegex(ValueError,"Play"):
+            dual_probe.serial(clients,"B")
+        calls.clear()
+        clients["B"].scene.return_value["isLoaded"]=False
+        with self.assertRaisesRegex(ValueError,"B "):
+            dual_probe.serial(clients)
+        self.assertNotIn("C",calls)
+
+    def test_serial_stops_on_domain_reload(self):
+        u = self.pair()["A"]
+        u.scene=Mock(return_value=dict(name="Boot",isLoaded=True,isDirty=False))
+        state=dict(scene="Boot",port=u.port,playing=False,paused=False,compiling=False)
+        u.bridge=Mock(side_effect=[dict(state,domain="1"),False,dict(state,domain="2")])
+        with self.assertRaisesRegex(ValueError,"已改变"):
+            dual_probe.serial({"A":u})
+
 
 class FeatureTests(unittest.TestCase):
     def setUp(self):

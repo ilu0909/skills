@@ -64,18 +64,28 @@ def svn(project, *args):
     return run("svn", *args, "--non-interactive", project)
 
 
-def heads(p):
+def heads(p, before=None, unavailable=None):
     verify_profile(p)
     h = {}
-    for key, repo in p["repos"].items():
+    def read(key):
+        if key=="svn":
+            project = p["project"]
+            require(svn(project, "info", "--show-item", "relative-url") == p["svn_relative"],
+                    "SVN 工作副本分支不同")
+            return int(svn(project, "info", "-r", "HEAD", "--show-item", "last-changed-revision"))
+        repo = p["repos"][key]
         ref = "refs/heads/"+p["branch"]
         sha, actual = run("git", "ls-remote", "--exit-code", "origin", ref, cwd=repo).split()
         require(actual == ref and re.fullmatch("[0-9a-f]{40,64}", sha), "远端分支异常")
-        h[key] = sha
-    project = p["project"]
-    require(svn(project, "info", "--show-item", "relative-url") == p["svn_relative"],
-            "SVN 工作副本分支不同")
-    h["svn"] = int(svn(project, "info", "-r", "HEAD", "--show-item", "last-changed-revision"))
+        return sha
+    for key in (*p["repos"],"svn"):
+        try:
+            h[key] = read(key)
+        except (subprocess.TimeoutExpired,TimeoutError):
+            if unavailable is None or not before or key not in before:
+                raise
+            unavailable[key] = "head"
+            h[key] = before[key]
     return h
 
 
@@ -342,26 +352,59 @@ class Jenkins:
         require(all(params.get(k) == v for k, v in self.p["params"].items()), "实际打版参数不匹配")
         return {k: b.get(k) for k in ("number", "queueId", "building", "result")}
 
-def cycle(p, folder, st, ci, save, allowed, source=heads, diff=None):
-    current = source(p)
+def cycle(p, folder, st, ci, save, allowed, source=None, diff=None):
+    missing = {}
+    def sample():
+        return source(p) if source else heads(p,st["seen"],missing)
+    current = sample()
     q, _ = ci.info()
     previous = st["number"]
     was_building = st.get("job", {}).get("building")
     require(q["number"] >= previous, "构建编号回退，核实 Jenkins 任务")
-    delta, proofs = None, []
+    before = st["seen"]
+    require(before.keys()==current.keys() and before["svn"]<=current["svn"], "来源变更或修订回退")
+    delta, proofs = {}, []
+    after = previous-1 if q["number"] == previous and (was_building or q["building"]) else previous
+    def gaps():
+        old = st.get("unavailable",{})
+        if missing:
+            st["unavailable"] = {k:dict(stage=stage,head=st["seen"][k],
+                                        since=old.get(k,{}).get("since",stamp()),
+                                        after=old.get(k,{}).get("after",after),
+                                        attempts=old.get(k,{}).get("attempts",0)+1)
+                                 for k,stage in missing.items()}
+            save("source-timeout",sources=st["unavailable"])
+        else:
+            st.pop("unavailable",None)
+        restored = sorted(old.keys()-missing.keys())
+        if restored:
+            save("source-restored",sources=restored,heads=st["seen"])
+
     if st["seen"] != current:
         def report(proof):
             proofs.append(proof)
             save("git-history", **proof)
-        delta = (changes(p,st["seen"],current,folder,report) if diff is None
-                 else diff(p,st["seen"],current,folder))
+        if diff is not None:
+            delta = diff(p,before,current,folder)
+        else:
+            # 超时只保留该来源的原水位。历史冲突、回退和分支不符仍按整批暂停。
+            for key in current:
+                if current[key]==before[key]:
+                    continue
+                try:
+                    delta.update(changes(p,before,dict(before,**{key:current[key]}),folder,report))
+                except (subprocess.TimeoutExpired,TimeoutError):
+                    missing[key] = "history"
+                    current[key] = before[key]
     st.update(number=q["number"], poll=stamp(), job=q)
-    if delta is not None:
+    if before!=current:
         st["seen"] = current
         if delta:
             # 在构建期间观察到的提交可能已经被流水线检出。先保留该号供人工核对。
-            after = previous-1 if q["number"] == previous and (was_building or q["building"]) else previous
+            for k in delta:
+                after = min(after,st.get("unavailable",{}).get(k,{}).get("after",after))
             pending = st.setdefault("pending", {"after": after, "changes": {}})
+            pending["after"] = min(after,pending["after"])
             pending["heads"] = current
             for k, ids in delta.items():
                 pending["changes"][k] = list(dict.fromkeys(pending["changes"].get(k,[])+ids))
@@ -377,6 +420,9 @@ def cycle(p, folder, st, ci, save, allowed, source=heads, diff=None):
                 save("history-realigned",heads=current)
             else:
                 save("automation-output-ignored")
+    if st.get("pending") and st.get("unavailable") and not missing:
+        st["pending"]["heads"] = current
+    gaps()
     save("poll")
     if "ticket" in st:
         ticket = st["ticket"]
@@ -398,7 +444,7 @@ def cycle(p, folder, st, ci, save, allowed, source=heads, diff=None):
             else:
                 save("building", build=status)
         return
-    if "held" in st or "pending" not in st:
+    if missing or "held" in st or "pending" not in st:
         return
     pending = st["pending"]
     if q["queued"] is not None or q["building"]:
@@ -409,7 +455,11 @@ def cycle(p, folder, st, ci, save, allowed, source=heads, diff=None):
         return
     if not allowed():
         return
-    if source(p) != current:
+    fresh_heads = sample()
+    if missing:
+        gaps()
+        return
+    if fresh_heads != current:
         return
     fresh, args = ci.info()
     if fresh != q or not allowed():
@@ -527,7 +577,8 @@ def main():
     while remaining() > 0 and not stop.exists():
         try:
             cycle(p, folder, st, ci, save, allowed)
-            (folder/"build-last-ok").write_text(st["poll"], encoding="utf8")
+            if not st.get("unavailable"):
+                (folder/"build-last-ok").write_text(st["poll"], encoding="utf8")
             errors = 0
         except Exception as e:
             errors += 1
