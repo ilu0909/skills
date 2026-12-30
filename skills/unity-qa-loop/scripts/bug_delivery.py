@@ -239,8 +239,8 @@ def main():
     p.add_argument("--source",type=Path,help="已核实旧表的 XLSX 导出")
     p.add_argument("--archive",type=Path,help="本机重点回归清单 JSON")
     p.add_argument("--xlsx",type=Path,help="当前目标表的独立 XLSX 导出")
-    a = p.parse_args()
     p.add_argument("--outcomes",type=Path,help="按旧编号填写的本轮回归结果 JSON")
+    a = p.parse_args()
     print(json.dumps(check(load(a.receipt),a.stage,a.xlsx,a.source,a.archive,a.outcomes),ensure_ascii=False))
 
 

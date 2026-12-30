@@ -1,7 +1,9 @@
 """只在临时目录核对模拟表格、权限和处理回执。"""
 from copy import deepcopy
+import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -49,6 +51,19 @@ class DeliveryTests(unittest.TestCase):
     def reject(self,stage="check"):
         with self.assertRaises(ValueError):
             self.check(stage)
+
+    def test_cli_plan_and_review(self):
+        receipt = self.file.with_name("receipt.json")
+        receipt.write_text(json.dumps(self.data),encoding="utf-8")
+        outcomes = self.file.with_name("results.json")
+        outcomes.write_text(json.dumps(dict(sourceId=self.data["source"]["id"],results={})),encoding="utf-8")
+        def run(stage,*args):
+            return json.loads(subprocess.check_output([sys.executable,"-B","-X","utf8",delivery.__file__,
+                                                      stage,"--receipt",str(receipt),*map(str,args)]))
+        self.assertEqual(run("plan")["mode"],"copy")
+        report = run("review","--source",self.old,"--archive",self.archive,"--outcomes",outcomes)
+        self.assertEqual(len(report["groups"]["未测"]),4)
+        self.assertFalse(report["complete"])
 
     def test_new_round_and_priority(self):
         self.assertEqual(self.check("plan")["mode"],"copy")
