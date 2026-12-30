@@ -1,5 +1,7 @@
 # Unity 实测与证据
 
+每次开测先核对策划案和用例。重启前检查[BUG 日志](bug-logs.md)是否已经留存，登录时先处理待上传日志，再按[选服和大厅命令](test-commands.md)绑定本轮服号和测试角色。不同测试者、双端和不同服分开留证。
+
 ## 重启与实例绑定
 
 只对本次授权项目操作。先看 `ProjectSettings/ProjectVersion.txt`、工程路径、Unity 进程和编译状态，确认用户未在操作、未匹配、未实战、未处于结算采集中。保存测试证据，停止 Play 并核对场景是否有未保存修改。优先用当前接入的 Unity MCP 选择精确工程，`manage_editor` 的 stop 结束 Play，`manage_scene` 的 get_active 查 `isDirty`。场景有改动先保留。关闭目标编辑器窗口，等待该 PID 退出。按打版记录更新后再启动。停止 Play 或刷新脚本不能替代用户要求的完整重启。

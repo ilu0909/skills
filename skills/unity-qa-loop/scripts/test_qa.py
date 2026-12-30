@@ -1,5 +1,7 @@
 """离线演练。只使用模拟回执和内存数据，不连接 Jenkins、Unity、钉钉和远端仓库。"""
 import io
+import tempfile
+import shutil
 from pathlib import Path
 import json
 import struct
@@ -13,6 +15,125 @@ import unity_probe as unity
 import watch_build as w
 import resolve_owner as owner
 import check_environment as envcheck
+
+
+import log_evidence as logs
+import session_target as session
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        self.rows = [dict(id=901, name="901 甲服", test=True),
+                     dict(id=902, name="902 乙服", test=True),
+                     dict(id=903, name="903 线上", test=False)]
+
+    def test_named_selection_and_override(self):
+        old = dict(zone="901", phase="verified", source="branch")
+        self.assertEqual(session.target(self.rows, "901", old, "乙服")["zone"], "902")
+        self.assertEqual(session.target(self.rows, "901", old, "902 乙服")["action"], "select")
+        self.assertEqual(session.target(self.rows, "902", old, "902")["action"], "keep")
+
+    def test_manual_change_replaces_stale_target(self):
+        old = dict(zone="901", phase="verified", source="specified")
+        self.assertEqual(session.target(self.rows, "902", old),
+                         dict(zone="902", source="manual", action="keep"))
+        self.assertEqual(session.target(self.rows, "902", old, follow=True)["zone"], "902")
+        self.assertEqual(old["zone"], "901")
+
+    def test_not_yet_applied_is_not_a_manual_change(self):
+        old = dict(zone="901", phase="saved", source="specified")
+        with self.assertRaises(ValueError):
+            session.target(self.rows, "902", old)
+        self.assertEqual(session.target(self.rows, "902", old, follow=True)["zone"], "902")
+
+    def test_only_verified_branch_test_server(self):
+        self.assertEqual(session.target(self.rows, None, branch_zone="902")["source"], "branch")
+        for value in ["90", "903", "线上", "未知服", ""]:
+            with self.assertRaises(ValueError):
+                session.target(self.rows, "901", requested=value)
+
+    def test_ambiguous(self):
+        extra = self.rows+[dict(id=908, name="908 乙服", test=True)]
+        with self.assertRaises(ValueError):
+            session.target(extra, "901", requested="乙服")
+        with self.assertRaises(ValueError):
+            session.target(self.rows, "901", requested="902", follow=True)
+
+    def test_confirm_checks_actual_server_and_role(self):
+        state = dict(zone="901", phase="saved")
+        for actual, verified in [("902", True), ("901", False)]:
+            with self.assertRaises(ValueError):
+                session.confirm(state, actual, verified)
+        self.assertEqual(session.confirm(state, "901", True)["phase"], "verified")
+
+    def test_run_scoped_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"a"/"server.json"
+            session.write_state(path, dict(zone="901"))
+            session.write_state(path, dict(zone="902"))
+            self.assertEqual(w.load(path)["zone"],"902")
+
+
+class EvidenceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.project = Path(temp.name)/"project"
+        self.log = self.project/"log"
+        self.backup = self.log/"backup"
+        self.backup.mkdir(parents=True)
+        self.out = Path(temp.name)/"evidence"
+
+    def act(self, action="capture", case="QA-001"):
+        return logs.evidence(self.project, self.out, case, action)
+
+    def capture(self):
+        (self.log/"sample.log").write_bytes(b"sample")
+        (self.log/"details.txt").write_bytes(b"ok")
+        (self.log/"new.LOG").write_bytes(b"ignore")
+        result = self.act()
+        for name in ("sample.log","details.txt"):
+            shutil.move(self.log/name, self.backup/name)
+        return result
+
+    def test_capture_only_uploadable_logs(self):
+        result = self.capture()
+        self.assertEqual((result["count"], result["bytes"]), (2,8))
+        self.assertEqual(self.act("check")["phase"], "matched_not_uploaded")
+
+    def test_reject_empty_and_all_zero(self):
+        for _ in range(2):
+            with self.assertRaises(ValueError):
+                self.act()
+            (self.log/"empty.log").touch()
+
+    def test_reject_changed_same_size(self):
+        self.capture()
+        (self.backup/"sample.log").write_bytes(b"change")
+        with self.assertRaises(ValueError):
+            self.act("check")
+
+    def test_reject_changed_batch(self):
+        self.capture()
+        for name in ("other.log","other.bin"):
+            (self.backup/name).write_bytes(b"other")
+            with self.assertRaises(ValueError):
+                self.act("check")
+            (self.backup/name).unlink()
+        (self.backup/"sample.log").unlink()
+        with self.assertRaises(ValueError):
+            self.act("check")
+
+    def test_reject_overwrite_mislabel_and_project_folder(self):
+        self.capture()
+        with self.assertRaises(ValueError):
+            self.act("check", "QA-002")
+        (self.log/"more.log").write_bytes(b"next")
+        with self.assertRaises(FileExistsError):
+            self.act()
+        self.out = self.project/"private"
+        with self.assertRaises(ValueError):
+            self.act()
 
 
 class WatchTests(unittest.TestCase):

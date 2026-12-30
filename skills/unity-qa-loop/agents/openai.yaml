@@ -1,4 +1,4 @@
 interface:
   display_name: "Unity 联机验收与 BUG 复测"
   short_description: "按钉钉分工表自动填写 BUG 修复人员，跟踪提交和打版，更新 Unity 工程后复测回写"
-  default_prompt: "用 $unity-qa-loop 复测指定分支，按当版钉钉分工表自动分配修复人员，必要时补查 Jira，跟踪新提交和 Jenkins 打版，核实版本后更新工程、重启 Unity 并回写原钉钉 BUG 表。"
+  default_prompt: "用 $unity-qa-loop 做功能验收。先索要本次的策划案和测试用例，已提供的不重复问。按指定或手动选择的测试服更新本轮目标，核对登录服和角色，按需输入测试指令，复现后上传并核验 BUG 日志。按当版钉钉分工表自动分配修复人员，必要时补查 Jira，跟踪新提交和 Jenkins 打版，核实版本后更新工程、重启 Unity 并回写原钉钉 BUG 表。"

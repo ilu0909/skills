@@ -1,6 +1,7 @@
 {
   "branch": "qa-feature",
   "zone": "900",
+  "log_portal": "",
   "project": "C:/lab/qa-feature",
   "svn_relative": "^/branches/qa-feature",
   "repos": {
