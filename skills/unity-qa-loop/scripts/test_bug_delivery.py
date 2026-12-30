@@ -7,12 +7,15 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, PatternFill
+from openpyxl.worksheet.datavalidation import DataValidation
 
 import bug_delivery as delivery
+import audit_sheet as audit
 import resolve_owner as owner
 from watch_build import load
 
@@ -23,6 +26,7 @@ class DeliveryTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         folder = Path(temp.name)
         self.data = load(Path(__file__).resolve().parents[1]/"assets/delivery.example.json")
+        self.data["source"]["dropdown"]["column"]="G"
         self.old,self.file,self.archive = (folder/x for x in ("old.xlsx","new.xlsx","priority.json"))
         w = Workbook()
         sh = w.active
@@ -33,14 +37,14 @@ class DeliveryTests(unittest.TestCase):
         sh["A1"].fill = PatternFill("solid",fgColor="ABCDEF")
         for n,state in enumerate(delivery.PROGRESS,2):
             sh.row_dimensions[n].height = 64
-            for i in range(2,6):
+            for i in (2,4,5,6):
                 sh.cell(n,i).alignment = Alignment(wrap_text=True)
-            sh.cell(n,6).alignment = Alignment(horizontal="center",vertical="center")
+            sh.cell(n,7).alignment = Alignment(horizontal="center",vertical="center")
         w.save(self.file)
         for n,state in enumerate(delivery.PROGRESS,2):
             sh.cell(n,1).value = "T-"+str(n)
             sh.cell(n,2).value = "问题"+str(n)
-            sh.cell(n,6).value = state
+            sh.cell(n,7).value = state
         sh["K9"] = "旧说明"
         w.save(self.old)
         self.check("archive")
@@ -132,7 +136,7 @@ class DeliveryTests(unittest.TestCase):
                        lambda sh:setattr(sh.row_dimensions[3],"height",3),
                        lambda sh:setattr(sh["A1"],"fill",PatternFill()),
                        lambda sh:setattr(sh["B2"],"alignment",Alignment()),
-                       lambda sh:setattr(sh["F5"],"alignment",Alignment(horizontal="left")),
+                       lambda sh:setattr(sh["G5"],"alignment",Alignment(horizontal="left")),
                        lambda sh:sh.parent.create_sheet("旧页")):
             self.file.write_bytes(original)
             w = load_workbook(self.file)
@@ -140,6 +144,65 @@ class DeliveryTests(unittest.TestCase):
             w.save(self.file)
             w.close()
             self.reject("share")
+
+    def test_insert_c_in_cleared_copy_only(self):
+        source = self.file.with_name("seven.xlsx")
+        cleared = self.file.with_name("cleared.xlsx")
+        archive = self.file.with_name("legacy.json")
+        w = Workbook()
+        sh = w.active
+        sh.title = "BUG"
+        sh.append(delivery.LEGACY_HEADER)
+        sh.freeze_panes = "B2"
+        sh.column_dimensions["C"].width = 30
+        sh["A1"].fill = PatternFill("solid",fgColor="ABCDEF")
+        for n in range(2,6):
+            sh.row_dimensions[n].height = 64
+            for i in (2,3,4,5):
+                sh.cell(n,i).alignment = Alignment(wrap_text=True)
+            sh.cell(n,6).alignment = Alignment(horizontal="center",vertical="center")
+        w.save(cleared)
+        for i,v in enumerate(("T-1","问题","步骤","实际","预期","已通过","乙"),1):
+            sh.cell(2,i).value = v
+        w.save(source)
+        w.close()
+        self.data["source"]["dropdown"]["column"]="F"
+        def check(stage,file=None):
+            return delivery.check(self.data,stage,file,source,archive)
+        check("archive")
+        self.assertEqual(load(archive)["cases"][0]["复现步骤"],"步骤")
+        self.assertTrue(audit.audit(audit.read_excel(source)[0])["legacy_read_only"])
+        duplicate = self.file.with_name("clone.xlsx")
+        duplicate.write_bytes(source.read_bytes())
+        self.assertEqual(check("before-clear",duplicate)["columns"],7)
+        for path in (duplicate,self.file,source):
+            with self.assertRaises(ValueError):
+                check("before-insert",path)
+        self.assertEqual(check("before-insert",cleared)["insertBefore"],"C")
+        with self.assertRaises(ValueError):
+            check("check",cleared)
+        check("check",self.file)
+        self.assertEqual(source.read_bytes(),duplicate.read_bytes())
+
+    def test_permissions_dropdown_and_orphan_media(self):
+        for part,stage in (("target","check"),("share","share")):
+            with patch.dict(self.data[part]["acl"],{"members":[]}),self.subTest(part=part):
+                self.reject(stage)
+        with patch.dict(self.data["target"]["dropdown"],{"column":"F"}):
+            self.reject()
+        w = load_workbook(self.file)
+        rule = DataValidation(type="list",formula1='"'+",".join(delivery.PROGRESS)+'"')
+        rule.add("F2:F5")
+        w.active.add_data_validation(rule)
+        w.save(self.file)
+        self.reject()
+        w.active.data_validations.dataValidation.clear()
+        w.save(self.file)
+        w.close()
+        self.check("check")
+        with ZipFile(self.file,"a") as z:
+            z.writestr("xl/media/leftover.png",b"old")
+        self.reject()
 
     def test_group_permissions_and_delivery(self):
         self.check("share")
@@ -167,6 +230,122 @@ class DeliveryTests(unittest.TestCase):
                 self.reject("sent")
         share["messages"].append(deepcopy(msg))
         self.reject("sent")
+
+
+class ImageTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.file = Path(temp.name)/"images.xlsx"
+        self.original = self.file.with_suffix(".png")
+        self.original.write_bytes(b"\x89PNG\r\n\x1a\nexample")
+        w = Workbook()
+        sh = w.active
+        sh.title = "BUG"
+        sh.append(audit.HEADER)
+        sh.append(["T-2","问题","#VALUE!","步骤\n二","实际","预期","待复测","甲"])
+        sh.append(["T-3","问题",None,"步骤","实际","预期","待处理","乙"])
+        rule = DataValidation(type="list",formula1='"'+",".join(delivery.PROGRESS)+'"')
+        rule.add("G2:G3")
+        sh.add_data_validation(rule)
+        for n in (2,3):
+            sh.cell(n,7).alignment = Alignment(horizontal="center",vertical="center")
+        w.save(self.file)
+        w.close()
+        self.raw = dict(rowIndices=[2],colIndices=["C"],returnedRange="C2:C2",
+                        cells=[[dict(richText=dict(texts=[dict(type="image",resourceId="sample",
+                                                               width=192,height=102)]))]])
+
+    def embed(self,vm=1,external=False,missing=False):
+        # 人工构造元数据引用链，不依赖用户截图、测试环境或网络。
+        with ZipFile(self.file) as z:
+            parts = {key:z.read(key) for key in z.namelist()}
+        key = "xl/worksheets/sheet1.xml"
+        parts[key] = parts[key].replace(b'r="C2"',f'r="C2" vm="{vm}"'.encode())
+        links = ""
+        for kind,name,payload in (
+                ("sheetMetadata","metadata.xml",'<metadata><metadataTypes><metadataType name="XLRICHVALUE"/>'
+                 '</metadataTypes><futureMetadata name="XLRICHVALUE"><bk><rvb i="0"/></bk></futureMetadata>'
+                 '<valueMetadata><bk><rc t="1" v="0"/></bk></valueMetadata></metadata>'),
+                ("rdRichValue","richData/values.xml",'<rvData><rv s="0"><v>0</v></rv></rvData>'),
+                ("rdRichValueStructure","richData/structure.xml",'<rvStructures><s t="_localImage">'
+                 '<k n="_rvRel:LocalImageIdentifier"/></s></rvStructures>'),
+                ("richValueRel","richData/links.xml",'<richValueRels xmlns:r="http://schemas.openxmlformats.org/'
+                 'officeDocument/2006/relationships"><rel r:id="r1"/></richValueRels>')):
+            links += f'<Relationship Id="{kind}" Type="https://example.invalid/{kind}" Target="{name}"/>'
+            parts["xl/"+name] = payload
+        key = "xl/_rels/workbook.xml.rels"
+        parts[key] = parts[key].replace(b"</Relationships>",links.encode()+b"</Relationships>")
+        mode = "External" if external else "Internal"
+        parts["xl/richData/_rels/links.xml.rels"] = (
+            '<Relationships><Relationship Id="r1" Type="https://example.invalid/image" '
+            f'TargetMode="{mode}" Target="../media/mock.png"/></Relationships>')
+        if not missing:
+            parts["xl/media/mock.png"] = self.original.read_bytes()
+        with ZipFile(self.file,"w") as z:
+            for key,value in parts.items():
+                z.writestr(key,value)
+
+    def test_rich_image_and_empty_csv(self):
+        self.embed()
+        rows,warnings = audit.read_excel(self.file)
+        self.assertEqual(warnings,[])
+        self.assertEqual(rows[2][2],"[图片]")
+        self.assertEqual(rows[3][2],"")
+        report = audit.audit(rows,owners=["乙"])
+        self.assertEqual(report["issues"],[])
+        self.assertEqual([x["id"] for x in report["candidates"]],["T-2","T-3"])
+        reply = dict(hasMore=False,returnedRange="A1:H2",rowIndices=[1,2],colIndices=list("ABCDEFGH"),
+                     csv="[row=1] "+",".join(audit.HEADER)+'\n[row=2] T-2,问题,,"步骤\n二",实际,预期,待复测,甲\n')
+        actual = audit.parse_reply(reply,"A1:H2")[2]
+        self.assertTrue(audit.same_row(rows[2],actual))
+        for i in (2,4,6,7):
+            self.assertFalse(audit.same_row(rows[2],actual[:i]+("异",)+actual[i+1:]))
+
+    def test_plain_errors_are_not_pictures(self):
+        rows,warnings = audit.read_excel(self.file)
+        self.assertTrue(warnings and audit.audit(rows)["issues"])
+        self.assertFalse(audit.same_row(rows[2],rows[2][:2]+("",)+rows[2][3:]))
+        self.embed(vm=2)
+        self.assertFalse(audit.cell_images(self.file))
+
+    def test_external_picture_not_accepted(self):
+        self.embed(external=True)
+        self.assertFalse(audit.cell_images(self.file))
+
+    def test_missing_media_not_accepted(self):
+        self.embed(missing=True)
+        self.assertFalse(audit.cell_images(self.file))
+
+    def test_image_is_bound_to_the_issue(self):
+        self.embed()
+        rows,_ = audit.read_excel(self.file)
+        result = audit.check_image(self.file,rows,"T-2",self.raw,self.original,self.raw)
+        self.assertEqual(result["dimensions"],[192,102])
+        self.original.write_bytes(b"other")
+        with self.assertRaises(ValueError):
+            audit.check_image(self.file,rows,"T-2",self.raw,self.original)
+        with self.assertRaises(ValueError):
+            audit.check_image(self.file,rows,"T-3",self.raw)
+        for field,value in (("resourceId","other"),("width",100),("height",50)):
+            before = deepcopy(self.raw)
+            before["cells"][0][0]["richText"]["texts"][0][field]=value
+            with self.assertRaises(ValueError):
+                audit.check_image(self.file,rows,"T-2",self.raw,before=before)
+        empty = dict(self.raw,cells=[[{}]])
+        with self.assertRaises(ValueError):
+            audit.check_image(self.file,rows,"T-2",empty)
+        empty.update(rowIndices=[3],returnedRange="C3:C3")
+        self.assertFalse(audit.check_image(self.file,rows,"T-3",empty)["present"])
+
+    def test_raw_proof_cannot_be_inferred_from_csv(self):
+        for cell in (None,dict(value="URL"),dict(richText=dict(texts=[None])),
+                     dict(richText=dict(texts=[dict(type="image",resourceId="id")]))):
+            with self.assertRaises(ValueError):
+                audit.raw_image(dict(self.raw,cells=[[cell]]),2)
+        for key,value in (("success",False),("hasMore",True),("returnedRange","G2:G2"),("rowIndices",[3])):
+            with self.assertRaises(ValueError):
+                audit.raw_image(dict(self.raw,**{key:value}),2)
 
 
 class TimeoutTests(unittest.TestCase):

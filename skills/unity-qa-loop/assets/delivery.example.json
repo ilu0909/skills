@@ -13,7 +13,16 @@
     "id": "old-sheet",
     "exportId": "old-sheet",
     "complete": true,
+    "acl": {
+      "node": "old-sheet",
+      "complete": true,
+      "members": [
+        {"type":"USER","id":"example-user","roleId":"EDITOR"},
+        {"type":"CONVERSATION","id":"example-group","roleId":"EDITOR"}
+      ]
+    },
     "dropdown": {
+      "column": "F",
       "first": 2,
       "last": 5,
       "continuous": true,
@@ -46,7 +55,16 @@
     "exportId": "new-sheet",
     "complete": true,
     "empty": true,
+    "acl": {
+      "node": "new-sheet",
+      "complete": true,
+      "members": [
+        {"type":"USER","id":"example-user","roleId":"EDITOR"},
+        {"type":"CONVERSATION","id":"example-group","roleId":"EDITOR"}
+      ]
+    },
     "dropdown": {
+      "column": "G",
       "first": 2,
       "last": 5,
       "continuous": true,
@@ -93,7 +111,8 @@
           "type": "CONVERSATION",
           "id": "example-group",
           "roleId": "EDITOR"
-        }
+        },
+        {"type":"USER","id":"example-user","roleId":"EDITOR"}
       ]
     },
     "url": "https://qa.example.invalid/sheets/new-sheet",

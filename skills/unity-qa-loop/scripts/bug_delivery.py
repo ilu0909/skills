@@ -6,8 +6,9 @@ import json
 from pathlib import Path
 import re
 from urllib.parse import urlsplit
+from zipfile import ZipFile
 
-from audit_sheet import HEADER, PROGRESS, cells
+from audit_sheet import HEADER, LEGACY_HEADER, PROGRESS, bug_cells, cell_images, header, image_value
 from watch_build import load, require
 
 
@@ -60,14 +61,14 @@ def book(file):
     try:
         require(w.sheetnames==["BUG"], "只允许一个 BUG 页，请核对模板")
         sh = w["BUG"]
-        require(cells(sh.cell(1,i).value for i in range(1,8))==HEADER, "七列表头不符")
+        header(sh)
         return sh
     finally:
         w.close()
 
 
 def content(sh):
-    # 遍历实际存储的单元格，包含隐藏行列、公式、超链接、批注和七列以外的备注。
+    # 遍历实际存储的单元格，包含隐藏行列、公式、超链接、批注和旁列备注。
     result = {}
     for cell in sh._cells.values():
         note = cell.comment.text if cell.comment else None
@@ -78,39 +79,62 @@ def content(sh):
     return result
 
 
+def media(file):
+    # 不依赖 Pillow。单元格图片或浮图都可能未被 openpyxl 载入。
+    with ZipFile(file) as z:
+        return sorted(hashlib.sha256(z.read(p)).hexdigest() for p in z.namelist()
+                      if p.startswith("xl/media/") and not p.endswith("/"))
+
+
 def regression(data, source):
     require(data["source"].get("exportId")==data["source"]["id"] and data["source"].get("complete") is True,
             "重点回归清单必须来自同一功能旧表的完整导出")
     sh = book(source)
+    names = header(sh)
+    images = cell_images(source) if names==HEADER else {}
     rows = []
-    for n in sorted({c.row for c in sh._cells.values() if c.row>1 and c.column<=7}):
-        row = cells(sh.cell(n,i).value for i in range(1,8))
+    for n in sorted({c.row for c in sh._cells.values() if c.row>1 and c.column<=len(names)}):
+        row = bug_cells((sh.cell(n,i) for i in range(1,len(names)+1)),images)
         if any(row):
-            rows.append(dict(zip(HEADER,row)))
+            rows.append(dict(zip(names,row)))
     return dict(sourceId=data["source"]["id"],sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
                 cases=rows)
 
 
 def compare_template(old, sh, last):
-    require(old.freeze_panes==sh.freeze_panes, "冻结位置改变")
+    from openpyxl.utils import get_column_letter, coordinate_to_tuple
+    names = header(old)
+    mapped = {i:HEADER.index(label)+1 for i,label in enumerate(names,1)}
+    require(old.freeze_panes, "原模板未冻结首行，先核对模板")
+    row,col = coordinate_to_tuple(old.freeze_panes)
+    # 冻结的是左侧原有字段。插在冻结区内时边界跟随原列右移。
+    if names==LEGACY_HEADER and col>3:
+        col += 1
+    require(sh.freeze_panes==get_column_letter(col)+str(row), "冻结位置改变")
     for name in ("defaultRowHeight","defaultColWidth","baseColWidth"):
         require(getattr(old.sheet_format,name)==getattr(sh.sheet_format,name), "默认宽高改变")
-    for a,b,prop in ((old.column_dimensions,sh.column_dimensions,"width"),
-                     (old.row_dimensions,sh.row_dimensions,"height")):
-        def sizes(items):
-            return {k:(getattr(v,prop),v.hidden,getattr(v,"min",None),getattr(v,"max",None))
-                    for k,v in items.items() if getattr(v,prop) is not None or v.hidden}
-        require(sizes(a)==sizes(b), "列宽、行高或隐藏范围改变")
+    def width(sheet, index):
+        for dim in sheet.column_dimensions.values():
+            if dim.min<=index<=dim.max:
+                return dim.width,dim.hidden
+        return sheet.sheet_format.defaultColWidth,False
+    def heights(sheet):
+        return {k:(v.height,v.hidden) for k,v in sheet.row_dimensions.items() if v.height or v.hidden}
+    require(heights(old)==heights(sh), "行高或隐藏行改变")
+    for col,dest in mapped.items():
+        require(width(old,col)==width(sh,dest), HEADER[dest-1]+"列宽或隐藏范围改变")
+    require(not width(sh,3)[1], "问题截图列不能隐藏")
     for n in range(1,last+1):
-        for col in range(1,8):
-            a,b = old.cell(n,col),sh.cell(n,col)
+        for col,dest in mapped.items():
+            a,b = old.cell(n,col),sh.cell(n,dest)
             require(a.font==copy(b.font) and a.fill==copy(b.fill), f"{b.coordinate} 字体或颜色改变")
             require(a.alignment.wrap_text==b.alignment.wrap_text, f"{b.coordinate} 换行改变")
 
 
-def dropdown(item, last):
-    # 回读 get-dropdown 的实际覆盖范围和选项，避免只检查有数据的 F 列。
+def dropdown(item, last, column):
+    # 列由源表表头确定。副本必须按迁移后的 G 列单独回读。
     rule = item["dropdown"]
+    require(rule.get("column")==column, "进度下拉应在 "+column+" 列")
     require(rule["first"]==2 and rule["last"]>=last and rule.get("continuous") is True
             and rule.get("multi") is False, "进度下拉不连续、范围不足或开启多选")
     options = rule["options"]
@@ -119,8 +143,28 @@ def dropdown(item, last):
     return [o["color"].lower() for o in options]
 
 
+def check_members(data):
+    # 已明确授权调整的目标群仍由 group_check 按实际回执核对。
+    share = data.get("share",{})
+    def members(item):
+        acl = item.get("acl",{})
+        require(acl.get("complete") is True and acl.get("node")==item["id"]
+                and isinstance(acl.get("members"),list), "请完整核对源表及副本的成员权限")
+        return sorted((m["type"],m["id"],m["roleId"]) for m in acl["members"]
+                      if m["roleId"]!="OWNER" and not (share.get("authorized") is True
+                      and m["type"]=="CONVERSATION" and m["id"]==share.get("group")))
+    require(members(data["source"])==members(data["target"]), "副本成员或权限发生变化，先按授权核实")
+
+
+def empty_table(sh, file, names):
+    allowed = {f"{c}1":(v,None,None,None) for c,v in zip("ABCDEFGH",names)}
+    require(content(sh)==allowed, "残留旧问题、备注、链接或公式")
+    require(not sh._images and not sh._charts and not media(file), "副本中有旧附件或图表")
+
+
 def inspect_table(data, mode, file, source=None):
     sh = book(file)
+    require(header(sh)==HEADER, "七列旧表只读，须在新副本的 C 列插入问题截图")
     item = data["target"]
     require(item.get("complete") is True and item.get("exportId")==item["id"],
             "须从同一表格完整回读并导出")
@@ -129,23 +173,32 @@ def inspect_table(data, mode, file, source=None):
     require(type(last) is int and 2<=last<=1048576, "需覆盖全部预设行")
     if mode!="reuse":
         require(item.get("empty") is True, "未完整确认表体和旁列为空")
-        allowed = {f"{c}1":(v,None,None,None) for c,v in zip("ABCDEFG",HEADER)}
-        require(content(sh)==allowed, "残留旧问题、备注、链接或公式")
-        require(not sh._images and not sh._charts, "副本中有旧附件或图表")
-    colors = dropdown(item,last)
+        empty_table(sh,file,HEADER)
+    colors = dropdown(item,last,"G")
     if mode=="copy":
         old = book(source)
-        require(last>=max((c.row for c in old._cells.values() if c.column<=7 and c.value is not None),
+        names = header(old)
+        require(last>=max((c.row for c in old._cells.values() if c.column<=len(names) and c.value is not None),
                           default=1), "检查范围未覆盖旧问题行")
         old_last = data["source"]["dropdown"]["last"]
         require(last>=old_last, "检查范围未覆盖模板进度列")
-        require(colors==dropdown(data["source"],old_last), "四档下拉颜色与模板不一致")
+        require(colors==dropdown(data["source"],old_last,"F" if names==LEGACY_HEADER else "G"),
+                "四档下拉颜色与模板不一致")
         compare_template(old,sh,last)
+        check_members(data)
+    rules = [v for v in sh.data_validations.dataValidation if v.type=="list"]
+    images = cell_images(file) if mode=="reuse" else {}
     for n in range(2,last+1):
-        f = sh.cell(n,6)
+        shot = sh.cell(n,3)
+        require(not shot.hyperlink and (shot.coordinate in images or shot.value is None or
+                shot.data_type=="f" and image_value(str(shot.value))), f"C{n} 应留空或插入单元格图片")
+        f = sh.cell(n,7)
         require((f.alignment.horizontal,f.alignment.vertical)==("center","center"),
-                f"F{n} 未水平垂直居中")
-        require(all(sh.cell(n,i).alignment.wrap_text for i in range(2,6)), f"第 {n} 行正文未换行")
+                f"G{n} 未水平垂直居中")
+        require(all(sh.cell(n,i).alignment.wrap_text for i in (2,4,5,6)), f"第 {n} 行正文未换行")
+        for rule in rules:
+            if all(t in (rule.formula1 or "") for t in PROGRESS):
+                require(not any(f"{col}{n}" in rule.cells for col in "CFH"), "进度下拉仍占用其他列")
 
 
 def group_check(data, mode, node, sent):
@@ -165,6 +218,8 @@ def group_check(data, mode, node, sent):
     require(acl.get("node")==node and acl.get("complete") is True, "群权限回读不完整或不属于本表")
     roles = [m["roleId"] for m in acl["members"] if m.get("type")=="CONVERSATION" and m.get("id")==group]
     require(roles==[role], "目标群实际权限与要求不符，应为 "+role)
+    if mode=="copy":
+        check_members(dict(data,target=dict(data["target"],acl=acl)))
     link = share["url"]
     parts = urlsplit(link)
     require(parts.scheme=="https" and parts.hostname and
@@ -219,12 +274,18 @@ def check(data, stage, file=None, source=None, archive=None, outcomes=None):
             return dict(result,**review(snapshot,load(outcomes)))
     node = target(data,mode)
     require(file and (not source or file.resolve()!=source.resolve()), "需独立的目标表导出")
-    if stage=="before-clear":
+    if stage in ("before-clear","before-insert"):
         require(mode=="copy", "禁止清空复用表或原表")
         require(data["target"].get("exportId")==node and data["target"].get("complete") is True,
                 "复制后须完整回读副本，核对导出来源")
-        require(content(book(source))==content(book(file)), "副本与旧表内容不同，先核对并发修改")
-        return result
+        old,sh = book(source),book(file)
+        if stage=="before-insert":
+            require(header(old)==header(sh)==LEGACY_HEADER, "仅允许七列模板的未扩列副本插 C")
+            empty_table(sh,file,LEGACY_HEADER)
+            return dict(result,insertBefore="C",length=1)
+        require(content(old)==content(sh) and media(source)==media(file) and cell_images(source)==cell_images(file),
+                "副本与旧表内容或图片不同，先核对并发修改")
+        return dict(result,columns=len(header(old)))
     require(stage in ("check","share","sent"), "阶段不适用于当前表格")
     inspect_table(data,mode,file,source)
     if stage in ("share","sent"):
@@ -234,7 +295,7 @@ def check(data, stage, file=None, source=None, archive=None, outcomes=None):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
-    p.add_argument("stage",choices=("plan","archive","before-clear","check","share","sent","review"))
+    p.add_argument("stage",choices=("plan","archive","before-clear","before-insert","check","share","sent","review"))
     p.add_argument("--receipt",type=Path,required=True,help="按钉钉操作页整理的本轮私有回读")
     p.add_argument("--source",type=Path,help="已核实旧表的 XLSX 导出")
     p.add_argument("--archive",type=Path,help="本机重点回归清单 JSON")

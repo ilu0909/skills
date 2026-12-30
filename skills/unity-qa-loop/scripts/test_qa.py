@@ -354,7 +354,7 @@ class OwnerTests(unittest.TestCase):
                    5:("1","功能",self.key,self.name,"甲","乙","")}
         self.jira={"key":self.key,"fields":{"summary":self.name,"assignee":{"displayName":"乙"},
                                            "status":{"name":"开启"}}}
-        self.bug=("QA-07","显示不全","复现","实际","预期","待处理","")
+        self.bug=("QA-07","显示不全","[图片]","复现","实际","预期","待处理","")
 
     def resolve(self,role="auto"):
         todo = owner.select(self.rows,"示例功能-",title=self.name)
@@ -444,22 +444,70 @@ class OwnerTests(unittest.TestCase):
              self.assertRaises(ValueError):
             owner.fill((),*self.bug[:2],"乙",1)
 
-    def test_fill_only_g_and_readback(self):
+    def test_fill_only_h_and_readback(self):
         with patch.object(owner,"rows_of",return_value={1:sheet.HEADER,3:self.bug}), \
+             patch.object(owner,"screenshot",return_value=("pic",192,102)) as image, \
              patch.object(owner,"account",return_value=1), \
-             patch.object(owner,"read_part",side_effect=[{3:self.bug},{3:self.bug[:-1]+("乙",)}]), \
+             patch.object(owner,"read_part",side_effect=[{1:sheet.HEADER},{3:self.bug},{3:self.bug[:-1]+("乙",)}]), \
              patch.object(owner,"dws") as write:
             self.assertTrue(owner.fill((),*self.bug[:2],"乙",1)["written"])
-            write.assert_called_once_with("sheet","range","update","--range","G3","--values",'[["乙"]]')
+            write.assert_called_once_with("sheet","range","update","--range","H3","--values",'[["乙"]]')
+            self.assertEqual(image.call_count,2)
+
+    def test_empty_csv_cannot_hide_a_changed_screenshot(self):
+        row=self.bug[:2]+("",)+self.bug[3:]
+        with patch.object(owner,"rows_of",return_value={1:sheet.HEADER,3:row}), \
+             patch.object(owner,"screenshot",side_effect=[("pic",192,102),None]), \
+             patch.object(owner,"account",return_value=1), \
+             patch.object(owner,"read_part",side_effect=[{1:sheet.HEADER},{3:row},{3:row[:-1]+("乙",)}]), \
+             patch.object(owner,"dws") as write,self.assertRaisesRegex(ValueError,"勿重复写"):
+            owner.fill((),*row[:2],"乙",1)
+        self.assertEqual(write.call_count,1)
+
+    def test_read_native_image_separately(self):
+        value=dict(rowIndices=[3],colIndices=["C"],returnedRange="C3:C3",cells=[[{}]])
+        with patch.object(owner,"dws",return_value=value) as read:
+            self.assertIsNone(owner.screenshot((),3))
+            read.assert_called_once_with("sheet","range","read","--range","C3:C3","--value-render-option","raw_value")
+
+    def test_timeout_only_reconciles_exact_row(self):
+        after=self.bug[:-1]+("乙",)
+        for value in (after,self.bug,("QA-08",)+after[1:]):
+            with patch.object(owner,"rows_of",return_value={1:sheet.HEADER,3:self.bug}), \
+                 patch.object(owner,"screenshot",return_value=("pic",192,102)), \
+                 patch.object(owner,"account",return_value=1), \
+                 patch.object(owner,"read_part",side_effect=[{1:sheet.HEADER},{3:self.bug},{3:value}]), \
+                 patch.object(owner,"dws",side_effect=owner.subprocess.TimeoutExpired("dws",45)) as write:
+                if value==after:
+                    self.assertTrue(owner.fill((),*self.bug[:2],"乙",1)["written"])
+                else:
+                    with self.assertRaisesRegex(ValueError,"勿重复写"):
+                        owner.fill((),*self.bug[:2],"乙",1)
+                self.assertEqual(write.call_count,1)
 
     def test_changed_while_assigning(self):
         with patch.object(owner,"rows_of",return_value={1:sheet.HEADER,3:self.bug}), \
+             patch.object(owner,"screenshot",return_value=("pic",192,102)), \
              patch.object(owner,"account",return_value=1), \
-             patch.object(owner,"read_part",return_value={3:self.bug[:-1]+("丙",)}), \
+             patch.object(owner,"read_part",side_effect=[{1:sheet.HEADER},{3:self.bug[:-1]+("丙",)}]), \
              patch.object(owner,"dws") as write:
             with self.assertRaises(ValueError):
                 owner.fill((),*self.bug[:2],"乙",1)
             write.assert_not_called()
+
+    def test_legacy_sheet_and_header_drift_cannot_be_written(self):
+        for names in (sheet.LEGACY_HEADER,sheet.LEGACY_HEADER+("",)):
+            with patch.object(owner,"rows_of",return_value={1:names,3:self.bug}), \
+                 patch.object(owner,"dws") as write,self.assertRaises(ValueError):
+                owner.fill((),*self.bug[:2],"乙",1)
+            write.assert_not_called()
+        with patch.object(owner,"rows_of",return_value={1:sheet.HEADER,3:self.bug}), \
+             patch.object(owner,"screenshot",return_value=("pic",192,102)), \
+             patch.object(owner,"account",return_value=1), \
+             patch.object(owner,"read_part",return_value={1:sheet.LEGACY_HEADER}), \
+             patch.object(owner,"dws") as write,self.assertRaises(ValueError):
+            owner.fill((),*self.bug[:2],"乙",1)
+        write.assert_not_called()
 
     def test_incomplete_and_unavailable(self):
         with patch.object(owner,"dws",return_value={"colIndices":list("ABCDEFG"),"csv":"",
@@ -505,7 +553,7 @@ class UnityTests(unittest.TestCase):
         line=f'Unity.exe -projectPath "{project}" -logFile "test.log"'
         self.assertTrue(unity.same_project(project,line))
         self.assertFalse(unity.same_project(project.parent/"游戏",line))
-        self.assertFalse(unity.same_project(project,line+" -projectPath C:/master"))
+        self.assertFalse(unity.same_project(project,line+f' -projectPath "{project.parent / "other"}"'))
         self.assertFalse(unity.same_project(Path.cwd()/"Runtime","Unity.exe -projectPath Runtime"))
         net="TCP   [::1]:5000    [::]:0    LISTENING    1234"
         self.assertTrue(unity.listener(net,1234,5000))
@@ -527,7 +575,7 @@ class UnityTests(unittest.TestCase):
 class SheetTests(unittest.TestCase):
     def test_multiline_and_gap(self):
         reply={"colIndices":list("ABCDEFG"),"rowIndices":[1,3],"returnedRange":"A1:G3","hasMore":False,
-               "csv":"[row=1] "+",".join(sheet.HEADER)+'\n[row=3] QA-07,"错,误","先按\n再点",失败,成功,待处理,甲、乙'}
+               "csv":"[row=1] "+",".join(sheet.LEGACY_HEADER)+'\n[row=3] QA-07,"错,误","先按\n再点",失败,成功,待处理,甲、乙'}
         fake=Mock()
         fake.read_text.return_value=json.dumps(reply)
         rows=sheet.read_csv_reply(fake)
