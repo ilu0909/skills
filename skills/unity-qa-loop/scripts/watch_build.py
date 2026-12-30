@@ -1,0 +1,397 @@
+"""Git/SVN → Jenkins. 输出候选构建，不更新工程、不写 BUG 表。"""
+import argparse
+import base64
+import datetime as dt
+import hashlib
+from http.cookiejar import CookieJar
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+import urllib.error
+import urllib.parse as url
+import urllib.request as http
+import xml.etree.ElementTree as ET
+
+
+def require(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def load(file):
+    return json.loads(file.read_text(encoding="utf-8-sig"))
+
+
+def stamp():
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def run(*args, cwd=None, timeout=35):
+    env = {k:v for k,v in os.environ.items() if not k.startswith("UNITY_QA_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+    return subprocess.check_output(args, cwd=cwd, stdin=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=timeout,
+                                   env=env).decode("utf-8-sig").strip()
+
+
+def verify_profile(p):
+    branch = p["branch"]
+    require(re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", branch) and ".." not in branch, "分支名无效")
+    require(p["repos"] and "svn" not in p["repos"] and
+            all(re.fullmatch(r"[\w-]+", k) for k in p["repos"]), "Git 仓库名无效")
+    require(p["svn_relative"].endswith("/"+branch), "SVN 与分支不符")
+    job = url.urlsplit(p["jenkins"])
+    require(job.scheme in ("http", "https") and job.hostname and not job.username
+            and not job.password and not job.query and not job.fragment and
+            re.fullmatch(r"(?:/job/[^/]+)+/", job.path), "须提供完整的测试 job 根地址")
+    require(p["params"] == {"BranchExt": f'{branch}({p["zone"]})',
+                            "BuildAppExt": "不打包"}, "只支持指定测试分支和服的不打包流程")
+    require(re.fullmatch(r"\d+", str(p["zone"])), "测试服编号无效")
+
+
+def svn(project, *args):
+    return run("svn", *args, "--non-interactive", project)
+
+
+def heads(p):
+    verify_profile(p)
+    h = {}
+    for key, repo in p["repos"].items():
+        ref = "refs/heads/"+p["branch"]
+        sha, actual = run("git", "ls-remote", "--exit-code", "origin", ref, cwd=repo).split()
+        require(actual == ref and re.fullmatch("[0-9a-f]{40,64}", sha), "远端分支异常")
+        h[key] = sha
+    project = p["project"]
+    require(svn(project, "info", "--show-item", "relative-url") == p["svn_relative"],
+            "SVN 工作副本分支不同")
+    h["svn"] = int(svn(project, "info", "-r", "HEAD", "--show-item", "last-changed-revision"))
+    return h
+
+
+def automated(p, author, title):
+    return (author.partition("@")[0].lower() in {x.lower() for x in p["automation_authors"]}
+            or any(s and title.strip().lower().startswith(s.lower()) for s in p["automation_prefixes"]))
+
+
+def git_inputs(p, key, old, new, folder):
+    repo = p["repos"][key]
+
+    def history(base):
+        run("git", "merge-base", "--is-ancestor", old, new, cwd=base)
+        return run("git", "log", "--format=%H%x09%an%x09%s", old+".."+new, cwd=base)
+
+    try:
+        lines = history(repo)
+    except subprocess.CalledProcessError:
+        # 只在当前验收目录取提交历史，不切换、拉取或改写开发者的工作副本。
+        cache = folder/(key+".git")
+        remote = run("git", "remote", "get-url", "origin", cwd=repo)
+        require(not remote.startswith("-") and not
+                (remote.startswith(("https:", "http:")) and "@" in url.urlsplit(remote).netloc),
+                "请使用凭据管理器配置仓库")
+        if not cache.exists():
+            run("git", "init", "--bare", str(cache))
+        run("git", "fetch", "--depth=256", "--filter=tree:0", "--no-tags",
+            remote, "refs/heads/"+p["branch"], cwd=cache, timeout=120)
+        lines = history(cache)
+    commits = [l.split("\t", 2) for l in lines.splitlines()]
+    require(commits, "Git 区间为空，核对分支历史")
+    return [sha for sha, author, title in commits if not automated(p, author, title)]
+
+
+def changes(p, before, now, folder):
+    require(before.keys() == now.keys() and before["svn"] <= now["svn"], "来源变更或修订回退")
+    result = {}
+    for key in p["repos"]:
+        if before[key] != now[key]:
+            ids = git_inputs(p, key, before[key], now[key], folder)
+            if ids:
+                result[key] = ids
+    if now["svn"] != before["svn"]:
+        xml = svn(p["project"], "log", "--xml", "-r", f'{before["svn"]+1}:{now["svn"]}')
+        entries = ET.fromstring(xml).findall("logentry")
+        require(entries and max(int(e.get("revision")) for e in entries) == now["svn"],
+                "分支日志不完整，保留原水位")
+        ids = [int(e.get("revision")) for e in entries if not automated(
+            p, e.findtext("author") or "", e.findtext("msg") or "")]
+        if ids:
+            result["svn"] = ids
+    return result
+
+
+class NoRedirect(http.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+class Jenkins:
+    def __init__(self, p):
+        self.p, self.job = p, p["jenkins"]
+        self.root = self.job.split("/job/")[0]
+        self.op = http.build_opener(http.ProxyHandler({}), NoRedirect(), http.HTTPCookieProcessor(CookieJar()))
+
+        user = os.getenv("UNITY_QA_JENKINS_USER")
+        key = os.getenv("UNITY_QA_JENKINS_API_TOKEN")
+        self.auth = bool(user or key)
+        if self.auth:
+            require(user and key and ":" not in user and self.root.startswith("https://")
+                    and self.root == os.getenv("UNITY_QA_JENKINS_ORIGIN"),
+                    "Jenkins 认证需完整环境变量并绑定同一 HTTPS 站点")
+            basic = base64.b64encode((user+":"+key).encode()).decode("ascii")
+            self.op.addheaders = [("Authorization","Basic "+basic)]
+
+    def get(self, loc, tree=None):
+        require(loc.startswith(self.root+"/"), "禁止跨站请求")
+        u = loc+"api/json"
+        if tree:
+            u += "?"+url.urlencode({"tree": tree})
+        with self.op.open(u, timeout=12) as r:
+            return json.load(r)
+
+    def info(self):
+        q = self.get(self.job, "displayName,buildable,queueItem[id],lastBuild[number,building,result],"
+                     "property[parameterDefinitions[name,choices,defaultParameterValue[value]]]")
+        require(q.get("buildable") and ("("+self.p["branch"]+")") in q["displayName"].replace("（","(").replace("）",")"), "Job 与分支不符或不可用")
+        fields = {x["name"]: x for group in q["property"] for x in group.get("parameterDefinitions", [])}
+        for k, v in self.p["params"].items():
+            require(v in fields[k]["choices"], "Jenkins 无对应选项 "+k)
+        args = {}
+        last = q.get("lastBuild") or {}
+        return {"number": last.get("number", 0), "building": last.get("building", False),
+                "queued": (q.get("queueItem") or {}).get("id"), "result": last.get("result")}, args | self.p["params"]
+
+    def submit(self, args, allowed):
+        headers = {}
+        if not self.auth:
+            crumb = self.get(self.root+"/crumbIssuer/")
+            require(crumb["crumbRequestField"] == "Jenkins-Crumb", "请核对 Jenkins CSRF 配置")
+            headers["Jenkins-Crumb"] = crumb["crumb"]
+        req = http.Request(self.job+"buildWithParameters?delay=0sec", data=url.urlencode(args).encode(),
+                           headers=headers, method="POST")
+        require(allowed(), "已到截止时间或已停止")
+        with self.op.open(req, timeout=20) as response:
+            loc = url.urljoin(self.root, response.getheader("Location", ""))
+            m = re.fullmatch(re.escape(self.root)+r"/queue/item/(\d+)/?", loc)
+            require(response.status == 201 and m, "提交回执不明确")
+            return int(m[1])
+
+    def locate(self, ticket):
+        if ticket.get("number"):
+            number = ticket["number"]
+        else:
+            qid = ticket["queue"]
+            try:
+                item = self.get(self.root+f"/queue/item/{qid}/", "id,cancelled,executable[number]")
+                require(item["id"] == qid, "队列 ID 不匹配")
+                if item.get("cancelled"):
+                    return {"result": "CANCELLED", "building": False}
+                number = (item.get("executable") or {}).get("number")
+                if number is None:
+                    return None
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+                rows = self.get(self.job, "builds[number,queueId]{0,60}")["builds"]
+                found = [x["number"] for x in rows if x.get("queueId") == qid]
+                require(len(found) == 1, "队列过期且未唯一找到构建，先查 Jenkins")
+                number = found[0]
+        b = self.get(self.job+f"{number}/", "number,queueId,building,result,actions[parameters[name,value]]")
+        require(b["number"] == number and number > ticket["after"] and
+                ("queue" not in ticket or b.get("queueId") == ticket["queue"]), "构建归属不符")
+        params = {i["name"]: i.get("value") for a in b["actions"] for i in a.get("parameters", [])}
+        require(all(params.get(k) == v for k, v in self.p["params"].items()), "实际打版参数不匹配")
+        return {k: b.get(k) for k in ("number", "queueId", "building", "result")}
+
+def cycle(p, folder, st, ci, save, allowed, source=heads, diff=changes):
+    current = source(p)
+    q, _ = ci.info()
+    previous = st["number"]
+    was_building = st.get("job", {}).get("building")
+    require(q["number"] >= previous, "构建编号回退，核实 Jenkins 任务")
+    st.update(number=q["number"], poll=stamp(), job=q)
+    if st["seen"] != current:
+        delta = diff(p, st["seen"], current, folder)
+        st["seen"] = current
+        if delta:
+            # 在构建期间观察到的提交可能已经被流水线检出。先保留该号供人工核对。
+            after = previous-1 if q["number"] == previous and (was_building or q["building"]) else previous
+            pending = st.setdefault("pending", {"after": after, "changes": {}})
+            pending["heads"] = current
+            for k, ids in delta.items():
+                pending["changes"].setdefault(k, []).extend(ids)
+            save("remote", changes=delta)
+        else:
+            save("automation-output-ignored")
+    save("poll")
+    if "ticket" in st:
+        ticket = st["ticket"]
+        status = ci.locate(ticket)
+        if status:
+            if status.get("number"):
+                ticket["number"] = status["number"]
+            if not status.get("building") and status.get("result"):
+                event = "candidate" if status["result"] == "SUCCESS" else "failed"
+                if "pending" in st and status.get("number"):
+                    follow = st["pending"]
+                    if event == "candidate":
+                        follow["after"] = min(follow["after"], status["number"]-1)
+                    else:
+                        follow["after"] = max(follow["after"], status["number"])
+                record = dict(st.pop("ticket"), **status, ended=stamp(), event=event)
+                st["history"].append(record)
+                save(event, build=status)
+            else:
+                save("building", build=status)
+        return
+    if "held" in st or "pending" not in st:
+        return
+    pending = st["pending"]
+    if q["queued"] is not None or q["building"]:
+        return
+    if q["number"] > pending["after"]:
+        st["held"] = dict(st.pop("pending"), reason="external", possible=q["number"])
+        save("check-existing-build", number=q["number"])
+        return
+    if not allowed():
+        return
+    if source(p) != current:
+        return
+    fresh, args = ci.info()
+    if fresh != q or not allowed():
+        return
+    st["held"] = dict(st.pop("pending"), reason="uncertain", submitted=stamp())
+    save("before-post")
+    qid = ci.submit(args, allowed)
+    st["ticket"] = dict(st.pop("held"), queue=qid)
+    save("triggered", queue=qid)
+
+
+def resolve(st, ci, number):
+    held = st["held"]
+    if number > 0:
+        ticket = dict(held, number=number)
+        result = ci.locate(ticket)
+        known = next((entry for entry in st["history"] if entry.get("number")==number), None)
+        if known:
+            require(result["result"] == "SUCCESS" and known["event"]=="candidate", "已有构建未成功")
+            for key, ids in held["changes"].items():
+                known["changes"][key] = list(dict.fromkeys(known["changes"].get(key, [])+ids))
+            known["verified_overlap"] = held["heads"]
+        else:
+            st["ticket"] = ticket
+    else:
+        info, _ = ci.info()
+        require(info["queued"] is None and not info["building"], "还有在途任务")
+        require(info["number"] == st["number"], "构建号已变化，请先只读观察并核对新增版本")
+        newer = st.get("pending", {})
+        changeset = {k: list(v) for k, v in held["changes"].items()}
+        for k, v in newer.get("changes", {}).items():
+            changeset.setdefault(k, []).extend(v)
+        st["pending"] = dict(after=info["number"], heads=st["seen"], changes=changeset)
+    del st["held"]
+
+
+def exclusive(file):
+    f = file.open("a+b")
+    f.seek(0)
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return f
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--profile", type=Path, required=True)
+    ap.add_argument("--run-dir", type=Path, required=True)
+    group = ap.add_mutually_exclusive_group(required=True)
+    group.add_argument("--probe", action="store_true", help="只读查询远端分支和 job")
+    group.add_argument("--init", action="store_true", help="以当前远端为基线，绝不追发旧版")
+    group.add_argument("--watch", action="store_true", help="持续观察，有 --auto-build 才提交")
+    group.add_argument("--resolve-build", type=int, help="核实后绑定构建号，确认未受理才用 0 恢复待发")
+    ap.add_argument("--auto-build", action="store_true")
+    ap.add_argument("--until", help="含时区的 ISO 8601 截止时间")
+    ap.add_argument("--interval", type=int, default=45)
+    a = ap.parse_args()
+    require(not a.auto_build or a.watch, "仅 --watch 可以自动打版")
+    folder = a.run_dir.resolve()
+    p = load(a.profile)
+    verify_profile(p)
+    ci = Jenkins(p)
+    key = hashlib.sha256(json.dumps({k: p[k] for k in ("branch", "zone", "project", "repos",
+        "svn_relative", "jenkins", "params")}, sort_keys=True).encode()).hexdigest()
+    state = folder/"build-state.json"
+    if a.probe:
+        print(json.dumps({"remote": heads(p), "jenkins": ci.info()[0],
+                          "params": p["params"]}, ensure_ascii=False))
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    # 同一用户、同一流水线只能有一个写入者，跨日期目录也互斥。
+    locks = Path.home()/".codex"/"unity-qa-loop"/"locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    handle = exclusive(locks/(hashlib.sha256(p["jenkins"].encode()).hexdigest()+".lock"))
+
+    def save(event, **info):
+        tmp = state.with_suffix(".tmp")
+        tmp.write_text(json.dumps(st, indent=2, ensure_ascii=False), encoding="utf8")
+        tmp.replace(state)
+        if event != "poll":
+            with (folder/"builds.jsonl").open("a", encoding="utf8") as out:
+                print(json.dumps(dict(at=stamp(), event=event, **info), ensure_ascii=False), file=out)
+
+    if a.init:
+        require(not state.exists(), "已有基线，请检查状态并续跑")
+        q = ci.info()[0]
+        st = dict(key=key, seen=heads(p), history=[], number=q["number"], job=q, started=stamp())
+        save("baseline", heads=st["seen"], job=q)
+        return
+    require(state.exists(), "请先 --init 或提供上轮目录")
+    st = load(state)
+    require(st["key"] == key, "原监控目标改变，请核实原任务")
+    if a.resolve_build is not None:
+        require("held" in st and a.resolve_build >= 0, "无待核对的回执或构建号非法")
+        resolve(st, ci, a.resolve_build)
+        save("reconciled", number=a.resolve_build)
+        return
+    deadline = dt.datetime.fromisoformat(a.until or "")
+    require(deadline.tzinfo and deadline.timestamp() > time.time() and a.interval >= 15,
+            "请提供未来截止时间及时区，轮询间隔至少 15 秒")
+    stop = folder/"stop-build"
+
+    def remaining():
+        return max(0, deadline.timestamp()-time.time())
+
+    def allowed():
+        return a.auto_build and remaining() > 25 and not stop.exists()
+
+    save("start", pid=os.getpid(), auto=a.auto_build, until=a.until)
+    errors = 0
+    while remaining() > 0 and not stop.exists():
+        try:
+            cycle(p, folder, st, ci, save, allowed)
+            (folder/"build-last-ok").write_text(st["poll"], encoding="utf8")
+            errors = 0
+        except Exception as e:
+            errors += 1
+            st = load(state)
+            save("error", kind=type(e).__name__, code=getattr(e, "code", None),
+                 message=str(e)[:150] if isinstance(e, ValueError) else None)
+            if errors >= 3 or "held" in st or isinstance(e, ValueError):
+                raise ValueError("观察暂停，请查 builds.jsonl、在途任务及原基线") from None
+        time.sleep(min(a.interval, remaining()))
+    save("stop", pending=bool(st.get("pending") or st.get("held") or st.get("ticket")))
+    handle.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        raise SystemExit(str(exc) if isinstance(exc, ValueError) else
+                         f"{type(exc).__name__} {getattr(exc, 'code', '')}，核对配置、访问和锁")

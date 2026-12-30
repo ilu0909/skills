@@ -1,6 +1,6 @@
 # ilu0909 的 Agent Skills
 
-我把游戏策划、界面评审和工具发布中反复用到的步骤整理成了 8 个中文技能。每个目录都有独立的 `SKILL.md`，可以先阅读流程，再按需安装。
+我把游戏策划、界面评审和工具发布中反复用到的步骤整理成了 9 个中文技能。每个目录都有独立的 `SKILL.md`，可以先阅读流程，再按需安装。
 
 ## 技能目录
 
@@ -14,6 +14,7 @@
 | [CodeBuddy 协作](skills/codebuddy-delegate/SKILL.md) | 按开发任务选择模型，指定工作目录、可修改范围和验证方法 |
 | [变更记录工具发布](skills/change-record-tool-release/SKILL.md) | 检查 pywebview 应用打包、资源一致性和更新后的启动状态 |
 | [PyInstaller 打包诊断](skills/pyinstaller-exe-av-blocked/SKILL.md) | 排查产物缺失、误报和旧代码，核验自建包中的版本标记 |
+| [Unity 功能验收与自动复测](skills/unity-qa-loop/SKILL.md) | 按钉钉分工表分配修复人员，跟踪提交和 Jenkins 测试构建，在 Unity 回归并回写 BUG 表 |
 
 ## 使用方法
 

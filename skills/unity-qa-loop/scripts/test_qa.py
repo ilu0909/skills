@@ -1,0 +1,422 @@
+"""离线演练。只使用模拟回执和内存数据，不连接 Jenkins、Unity、钉钉和远端仓库。"""
+import io
+from pathlib import Path
+import json
+import struct
+import unittest
+from unittest.mock import Mock, patch
+import urllib.error
+
+import audit_sheet as sheet
+import check_client as verify
+import unity_probe as unity
+import watch_build as w
+import resolve_owner as owner
+import check_environment as envcheck
+
+
+class WatchTests(unittest.TestCase):
+    def setUp(self):
+        clean = patch.dict(w.os.environ,{"UNITY_QA_JENKINS_USER":"","UNITY_QA_JENKINS_API_TOKEN":""})
+        clean.start()
+        self.addCleanup(clean.stop)
+        self.p = w.load(Path(__file__).resolve().parents[1]/"assets/profile.example.json")
+        w.verify_profile(self.p)
+        self.base = {"client":"a","server":"b","cpp":"c","svn":12}
+        self.heads = self.base.copy()
+        self.status = dict(number=7, building=False, result="SUCCESS", queued=None)
+        self.st = {"seen":self.base.copy(), "number":7, "history":[]}
+        self.ci = Mock()
+        self.ci.info.side_effect = lambda:(self.status.copy(),self.p["params"])
+        self.ci.submit.return_value = 42
+        self.ci.locate.return_value = None
+        self.save = Mock()
+        self.delta = Mock(side_effect=lambda p,b,h,d:{k:[v] for k,v in h.items() if b[k]!=v})
+
+    def tick(self, armed=True, probe=None):
+        w.cycle(self.p, None, self.st, self.ci, self.save, lambda:armed,
+                probe or (lambda p:self.heads.copy()), self.delta)
+
+    def test_observe_and_arm(self):
+        self.tick()
+        self.heads["server"] = "b1"
+        self.tick(False)
+        self.assertIn("server",self.st["pending"]["changes"])
+        self.ci.submit.assert_not_called()
+        self.tick()
+        self.tick()
+        self.ci.submit.assert_called_once()
+        self.assertEqual(self.st["ticket"]["queue"],42)
+        self.assertFalse(self.st["history"])
+
+    def test_merge_pending_queue_and_busy(self):
+        self.status["queued"]=93
+        self.heads["server"]="b1"
+        self.tick()
+        self.status.update(building=False,queued=93)
+        self.heads["cpp"]="c1"
+        self.tick()
+        self.ci.submit.assert_not_called()
+        self.status["queued"]=None
+        self.tick()
+        self.ci.submit.assert_called_once()
+        self.assertEqual(self.st["ticket"]["changes"],{"server":["b1"],"cpp":["c1"]})
+
+    def test_ignore_bot(self):
+        self.heads["svn"]=13
+        self.delta.side_effect=lambda *a:{}
+        self.tick()
+        self.ci.submit.assert_not_called()
+        self.assertEqual(self.st["seen"]["svn"],13)
+        self.assertTrue(w.automated(self.p,"Jenkins@ci","build"))
+        self.assertTrue(w.automated(self.p,"builder","[Jenkins][Build] 8"))
+        self.assertFalse(w.automated(self.p,"user","fix: Jenkins notification"))
+
+    def test_mixed_svn(self):
+        text = ('<log><logentry revision="13"><author>dev</author><msg>change</msg></logentry>'
+                '<logentry revision="14"><author>jenkins</author><msg>build</msg></logentry></log>')
+        with patch.object(w,"svn",return_value=text):
+            self.assertEqual(w.changes(self.p,self.base,dict(self.base,svn=14),None),{"svn":[13]})
+            with self.assertRaises(ValueError):
+                w.changes(self.p,self.base,dict(self.base,svn=15),None)
+
+    def test_timeout_restore_and_reconcile(self):
+        self.heads["client"]="a1"
+        self.ci.submit.side_effect=TimeoutError
+        with self.assertRaises(TimeoutError):
+            self.tick()
+        self.st=json.loads(json.dumps(self.st))
+        self.tick()
+        self.assertIn("held",self.st)
+        self.ci.submit.assert_called_once()
+        self.ci.locate.return_value=dict(number=8,building=True,result=None)
+        w.resolve(self.st,self.ci,8)
+        self.status["number"]=8
+        self.tick()
+        self.assertFalse(self.st["history"])
+        self.ci.locate.return_value=dict(number=8,building=False,result="SUCCESS")
+        self.tick()
+        self.assertEqual(self.st["history"][0]["event"],"candidate")
+        self.ci.submit.assert_called_once()
+
+    def test_external_build_not_auto_pass(self):
+        self.heads["cpp"]="c1"
+        self.status["number"]=8
+        self.tick()
+        self.assertEqual(self.st["held"]["reason"],"external")
+        self.assertFalse(self.st["history"])
+        self.ci.submit.assert_not_called()
+        self.status["queued"]=99
+        with self.assertRaises(ValueError):
+            w.resolve(self.st,self.ci,0)
+
+    def test_drift_between_polls(self):
+        self.tick(probe=Mock(side_effect=[dict(self.heads,svn=13),dict(self.heads,svn=14)]))
+        self.ci.submit.assert_not_called()
+        self.assertEqual(self.st["pending"]["heads"]["svn"],13)
+
+    def test_failure_while_a_new_commit_arrives(self):
+        self.heads["client"]="a2"
+        self.tick()
+        self.status.update(number=8,building=True)
+        self.ci.locate.return_value=dict(number=8,building=True,result=None)
+        self.heads["server"]="b2"
+        self.tick()
+        self.ci.locate.return_value=dict(number=8,building=False,result="FAILURE")
+        self.status.update(number=8,building=False,result="FAILURE")
+        self.tick()
+        self.assertEqual(self.st["history"][0]["event"],"failed")
+        self.assertEqual(self.st["pending"]["changes"],{"server":["b2"]})
+        self.tick()
+        self.assertEqual(self.ci.submit.call_count,2)
+
+    def test_overlap_success_needs_proof(self):
+        self.heads["client"]="a1"
+        self.tick()
+        self.heads["server"]="b2"
+        self.status.update(number=8,building=True)
+        self.ci.locate.return_value=dict(number=8,building=True,result=None)
+        self.tick()
+        self.ci.locate.return_value=dict(number=8,building=False,result="SUCCESS")
+        self.status.update(building=False,result="SUCCESS")
+        self.tick()
+        self.tick()
+        self.assertEqual(self.st["held"]["possible"],8)
+        self.ci.submit.assert_called_once()
+        w.resolve(self.st,self.ci,8)
+        self.assertEqual(len(self.st["history"]),1)
+        self.assertEqual(self.st["history"][0]["changes"]["server"],["b2"])
+        self.tick()
+        self.ci.submit.assert_called_once()
+
+    def test_initial_build_active(self):
+        self.st["job"]=dict(self.status,building=True)
+        self.heads["cpp"]="c2"
+        self.tick()
+        self.assertEqual(self.st["held"]["possible"],7)
+        self.ci.submit.assert_not_called()
+        w.resolve(self.st,self.ci,0)
+        self.tick()
+        self.ci.submit.assert_called_once()
+
+    def test_build_number_rollback(self):
+        self.heads["server"]="b3"
+        self.status["number"]=6
+        with self.assertRaises(ValueError):
+            self.tick()
+        self.assertEqual(self.st["seen"], self.base)
+        self.ci.submit.assert_not_called()
+
+    def test_verify_job_options(self):
+        ci=w.Jenkins(self.p)
+        choices=[dict(name=k,choices=[v]) for k,v in self.p["params"].items()]
+        payload=dict(buildable=True,displayName="开发分支（qa-feature）",queueItem={"id":42},
+                     lastBuild={"number":8, "building":True},
+                     property=[dict(parameterDefinitions=choices)])
+        ci.get=Mock(return_value=payload)
+        info, args=ci.info()
+        self.assertEqual(info["queued"],42)
+        self.assertEqual(args, self.p["params"])
+        payload["displayName"]="开发分支（qa-feature-other）"
+        with self.assertRaises(ValueError):
+            ci.info()
+        payload["displayName"]="开发分支（qa-feature）"
+        choices[0]["choices"]=[]
+        with self.assertRaises(ValueError):
+            ci.info()
+
+    def test_bad_destination(self):
+        for k,v in [("branch","master"),("zone","15"),("params",{"BuildAppExt":"device"}),
+                    ("jenkins","https://example.invalid/job/one/build?delay=0sec")]:
+            with self.assertRaises(ValueError):
+                w.verify_profile(dict(self.p,**{k:v}))
+
+    def test_queue_404_lookup_and_wrong_parameters(self):
+        ci = w.Jenkins(self.p)
+        missing = urllib.error.HTTPError("mock",404,"expired",{},None)
+        job = {"number":8,"queueId":42,"building":False,"result":"SUCCESS",
+               "actions":[{"parameters":[{"name":k,"value":v} for k,v in self.p["params"].items()]}]}
+        ci.get=Mock(side_effect=[missing,{"builds":[{"number":8,"queueId":42}]},job])
+        self.assertEqual(ci.locate({"queue":42,"after":7})["number"],8)
+        for invalid in (dict(job,queueId=41),dict(job,actions=[])):
+            ci.get=Mock(return_value=invalid)
+            with self.assertRaises(ValueError):
+                ci.locate({"queue":42,"after":7,"number":8})
+
+    def test_submit_and_cutoff(self):
+        ci=w.Jenkins(self.p)
+        ci.get=Mock(return_value={"crumbRequestField":"Jenkins-Crumb","crumb":"offline"})
+        ci.op=Mock()
+        with self.assertRaises(ValueError):
+            ci.submit(self.p["params"],lambda:False)
+        ci.op.open.assert_not_called()
+        from unittest.mock import MagicMock
+        reply=MagicMock()
+        reply.__enter__.return_value=reply
+        reply.status=201
+        reply.getheader.return_value="/queue/item/21/"
+        ci.op.open.return_value=reply
+        self.assertEqual(ci.submit(self.p["params"],lambda:True),21)
+        request=ci.op.open.call_args.args[0]
+        self.assertEqual(request.method,"POST")
+        self.assertEqual(w.url.parse_qs(request.data.decode())["BuildAppExt"],["不打包"])
+        reply.getheader.return_value="https://other.invalid/queue/item/21/"
+        with self.assertRaises(ValueError):
+            ci.submit(self.p["params"],lambda:True)
+
+
+class OwnerTests(unittest.TestCase):
+    def setUp(self):
+        self.key="DEMO-17"
+        self.name="【前端】示例功能-战斗端支持"
+        self.rows={2:("序号","类别","jira_id","内容","策划/美术","前端","后端"),
+                   5:("1","功能",self.key,self.name,"甲","乙","")}
+        self.jira={"key":self.key,"fields":{"summary":self.name,"assignee":{"displayName":"乙"},
+                                           "status":{"name":"开启"}}}
+        self.bug=("QA-07","显示不全","复现","实际","预期","待处理","")
+
+    def resolve(self,role="auto"):
+        todo = owner.select(self.rows,"示例功能-",title=self.name)
+        return owner.resolve(todo,lambda key:self.jira,role)[0]["owner"]
+
+    def handoff(self):
+        self.jira["fields"].update(assignee={"displayName":"甲"},status={"name":"待确认"})
+        change={"field":"assignee","fromString":"乙","toString":"甲"}
+        self.jira["changelog"]={"histories":[{"items":[change]}],"total":1}
+
+    def test_npm_windows_cli(self):
+        shim = str(Path.cwd()/"npm"/"dws.cmd")
+        native = type(Path.cwd())
+        with patch.object(owner.os,"name","nt"), patch.object(owner,"Path",native), \
+             patch.object(owner.shutil,"which",side_effect=[None,shim]), \
+             patch.object(native,"is_file",return_value=True):
+            self.assertTrue(owner.dws_program().endswith(str(native("vendor")/"dws.exe")))
+
+    def test_refresh_only_selected(self):
+        p=dict(profile="demo",corpId="org",userId="me",isOrgCurrent=True,isCurrent=True,status="expired")
+        with patch.object(owner,"dws",side_effect=[dict(profiles=[p]),dict(authenticated=True)]) as call:
+            self.assertEqual(owner.account(),("demo","org","me"))
+            call.assert_called_with("auth","status","--profile","demo")
+        with patch.object(owner,"dws",return_value=dict(profiles=[p,p])),self.assertRaises(ValueError):
+            owner.account()
+
+    def test_front_battle_and_config(self):
+        self.assertEqual(self.resolve(),"乙")
+        self.assertEqual(self.resolve("config"),"甲")
+
+    def test_back(self):
+        self.name="【后端】示例功能-匹配"
+        self.rows[5]=("1","功能",self.key,self.name,"甲","乙","丙")
+        self.jira["fields"].update(summary=self.name,assignee={"displayName":"丙"})
+        self.assertEqual(self.resolve(),"丙")
+
+    def test_handoff(self):
+        self.handoff()
+        self.assertEqual(self.resolve(),"乙")
+        self.jira["changelog"]["total"]=3
+        self.assertEqual(self.resolve(),"乙")
+        self.jira["changelog"]["total"]=1
+        self.jira["changelog"]["histories"][0]["items"][0]["fromString"]="丙"
+        self.assertEqual(self.resolve(),"乙")
+
+    def test_table_first_and_unfiled(self):
+        self.rows[5] = ("1","功能","",self.name,"甲","乙","")
+        todo = owner.select(self.rows,"示例功能-",title=self.name)
+        fetch = Mock(side_effect=AssertionError)
+        item = owner.resolve(todo,fetch)[0]
+        self.assertEqual((item["owner"],item["key"]),("乙",""))
+        fetch.assert_not_called()
+
+    def test_ambiguous_only_suggest(self):
+        self.rows[5] = ("1","功能",self.key,self.name,"甲","甲、乙","")
+        todo = owner.select(self.rows,"示例功能-",[self.key])
+        item=owner.resolve(todo,lambda key:self.jira)[0]
+        self.assertEqual(item["owner"],"")
+        self.assertEqual(item["candidate"],"乙")
+
+    def test_table_override(self):
+        self.jira["fields"]["assignee"]["displayName"]="丙"
+        todo=owner.select(self.rows,"示例功能-",[self.key])
+        self.assertIn("以表为准",owner.resolve(todo,lambda key:self.jira)[0]["jira"])
+        self.handoff()
+        self.assertIn("转交前",owner.resolve(todo,lambda key:self.jira)[0]["jira"])
+
+    def test_no_guess(self):
+        self.jira["fields"]["assignee"]["displayName"]="丙"
+        self.assertEqual(self.resolve(),"乙")
+        self.jira["fields"].update(summary="另一个标题",assignee={"displayName":"乙"})
+        self.assertEqual(self.resolve(),"乙")
+        with self.assertRaises(ValueError):
+            owner.select({**self.rows,9:self.rows[5]},"示例功能-",[self.key])
+        with self.assertRaises(ValueError):
+            owner.select(self.rows,"其他功能-",[self.key])
+        for name in ("","甲、乙","甲 乙","甲/乙","未分配","=A1"):
+            with self.assertRaises(ValueError):
+                owner.person(name)
+
+    def test_preserve_existing_and_duplicate(self):
+        with patch.object(owner,"rows_of",return_value={1:sheet.HEADER,3:self.bug[:-1]+("丙",)}), \
+             patch.object(owner,"dws") as write:
+            self.assertFalse(owner.fill((),*self.bug[:2],"乙",1)["written"])
+            write.assert_not_called()
+        with patch.object(owner,"rows_of",return_value={1:sheet.HEADER,3:self.bug,4:self.bug}), \
+             self.assertRaises(ValueError):
+            owner.fill((),*self.bug[:2],"乙",1)
+
+    def test_fill_only_g_and_readback(self):
+        with patch.object(owner,"rows_of",return_value={1:sheet.HEADER,3:self.bug}), \
+             patch.object(owner,"account",return_value=1), \
+             patch.object(owner,"read_part",side_effect=[{3:self.bug},{3:self.bug[:-1]+("乙",)}]), \
+             patch.object(owner,"dws") as write:
+            self.assertTrue(owner.fill((),*self.bug[:2],"乙",1)["written"])
+            write.assert_called_once_with("sheet","range","update","--range","G3","--values",'[["乙"]]')
+
+    def test_changed_while_assigning(self):
+        with patch.object(owner,"rows_of",return_value={1:sheet.HEADER,3:self.bug}), \
+             patch.object(owner,"account",return_value=1), \
+             patch.object(owner,"read_part",return_value={3:self.bug[:-1]+("丙",)}), \
+             patch.object(owner,"dws") as write:
+            with self.assertRaises(ValueError):
+                owner.fill((),*self.bug[:2],"乙",1)
+            write.assert_not_called()
+
+    def test_incomplete_and_unavailable(self):
+        with patch.object(owner,"dws",return_value={"colIndices":list("ABCDEFG"),"csv":"",
+                "rowIndices":[],"returnedRange":"A2:G3","hasMore":False}),self.assertRaises(ValueError):
+            owner.read_part((),2,3)
+        todo=owner.select(self.rows,"示例功能-",[self.key])
+        self.assertEqual(owner.resolve(todo,Mock(side_effect=TimeoutError))[0]["owner"],"乙")
+
+    def test_empty_or_wrong_jira(self):
+        self.jira["fields"]["assignee"]=None
+        self.assertEqual(self.resolve(),"乙")
+        self.jira["key"]="DEMO-18"
+        self.assertEqual(self.resolve(),"乙")
+
+
+class AuthTests(unittest.TestCase):
+    def test_jenkins_origin(self):
+        origin="https://ci.example.invalid"
+        conf={"jenkins":origin+"/job/test/"}
+        env={"UNITY_QA_JENKINS_USER":"test","UNITY_QA_JENKINS_API_TOKEN":"fake",
+             "UNITY_QA_JENKINS_ORIGIN":origin}
+        with patch.dict(w.os.environ,env):
+            ci=w.Jenkins(conf)
+            self.assertTrue(ci.auth)
+            with self.assertRaises(ValueError):
+                w.Jenkins({"jenkins":"http://ci.example.invalid/job/test/"})
+            with self.assertRaises(ValueError):
+                w.Jenkins({"jenkins":"https://other.invalid/job/test/"})
+            with self.assertRaises(ValueError):
+                ci.get("https://other.invalid/")
+
+    def test_env_offline(self):
+        with patch.object(w.http,"build_opener",side_effect=AssertionError), \
+             patch.object(w.subprocess,"run",side_effect=AssertionError):
+            result=envcheck.inspect(Path.cwd()/"example_absent")
+            self.assertEqual(result["AIBridge"]["state"],"MISSING")
+            self.assertEqual(result["Jenkins 读取与构建权限"]["state"],"NOT_CHECKED")
+
+
+class UnityTests(unittest.TestCase):
+    def test_ownership(self):
+        project=Path.cwd()/"sample"/"游戏 A"
+        line=f'Unity.exe -projectPath "{project}" -logFile "test.log"'
+        self.assertTrue(unity.same_project(project,line))
+        self.assertFalse(unity.same_project(project.parent/"游戏",line))
+        self.assertFalse(unity.same_project(project,line+" -projectPath C:/master"))
+        self.assertFalse(unity.same_project(Path.cwd()/"Runtime","Unity.exe -projectPath Runtime"))
+        net="TCP   [::1]:5000    [::]:0    LISTENING    1234"
+        self.assertTrue(unity.listener(net,1234,5000))
+        self.assertFalse(unity.listener(net,234,5000))
+        self.assertFalse(unity.listener(net,1234,5001))
+
+    def test_frames(self):
+        for fmt in ("<I",">Q"):
+            packet=struct.pack(fmt,2)+b"{}"
+            self.assertEqual(unity.framed_reply(io.BytesIO(packet),fmt),{})
+            with self.assertRaises(ValueError):
+                unity.framed_reply(io.BytesIO(packet[:-1]),fmt)
+
+    def test_digests(self):
+        self.assertEqual(verify.digest(b"a\r\n","a.lua"),verify.digest(b"a\n","a.lua"))
+        self.assertNotEqual(verify.digest(b"a\r\n","a.png"),verify.digest(b"a\n","a.png"))
+
+
+class SheetTests(unittest.TestCase):
+    def test_multiline_and_gap(self):
+        reply={"colIndices":list("ABCDEFG"),"rowIndices":[1,3],"returnedRange":"A1:G3","hasMore":False,
+               "csv":"[row=1] "+",".join(sheet.HEADER)+'\n[row=3] QA-07,"错,误","先按\n再点",失败,成功,待处理,甲、乙'}
+        fake=Mock()
+        fake.read_text.return_value=json.dumps(reply)
+        rows=sheet.read_csv_reply(fake)
+        self.assertEqual(rows[3][2],"先按\n再点")
+        self.assertEqual(sheet.audit(rows,owners=["乙"])["candidates"][0]["row"],3)
+        self.assertTrue(sheet.audit({**rows,4:rows[3]})["issues"])
+        fake.read_text.return_value=json.dumps(dict(reply,hasMore=True))
+        with self.assertRaises(ValueError):
+            sheet.read_csv_reply(fake)
+
+
+if __name__=="__main__":
+    unittest.main(verbosity=2)

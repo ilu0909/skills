@@ -1,0 +1,63 @@
+# Unity 实测与证据
+
+## 重启与实例绑定
+
+只对本次授权项目操作。先看 `ProjectSettings/ProjectVersion.txt`、工程路径、Unity 进程和编译状态，确认用户未在操作、未匹配、未实战、未处于结算采集中。保存测试证据，停止 Play 并核对场景是否有未保存修改。优先用当前接入的 Unity MCP 选择精确工程，`manage_editor` 的 stop 结束 Play，`manage_scene` 的 get_active 查 `isDirty`。场景有改动先保留。关闭目标编辑器窗口，等待该 PID 退出。按打版记录更新后再启动。停止 Play 或刷新脚本不能替代用户要求的完整重启。
+
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='Unity.exe'" | Select-Object ProcessId, ExecutablePath, @{Name='Project';Expression={if ($_.CommandLine -match '-projectPath\s+("[^"]+"|\S+)') { $Matches[1] }}}
+Get-Content (Join-Path $cfg.project 'ProjectSettings/ProjectVersion.txt')
+Get-ChildItem "$HOME/.unity-mcp/unity-mcp-status-*.json" | ForEach-Object {
+    Get-Content $_.FullName -Raw | ConvertFrom-Json | Select-Object project_path, unity_port
+}
+# 仅在旧实例已退出、更新已核对后启动。$editor 取匹配的 Unity.exe 完整路径，$platform 沿用目标工程的实际平台。
+$log = Join-Path $run ("Unity-" + $number + "-A-" + (Get-Date -Format HHmmss) + '.log')
+$launch = @('-projectPath',('"' + $cfg.project + '"'),'-buildTarget',$platform,'-logFile',('"' + $log + '"'))
+$player = Start-Process -FilePath $editor -ArgumentList $launch -WindowStyle Hidden -PassThru
+Select-String -LiteralPath $log -SimpleMatch '[AIBridge] listening on' | Select-Object -Last 1
+Get-NetTCPConnection -State Listen -OwningProcess $player.Id | Select-Object LocalAddress,LocalPort
+```
+
+命令行只在本机用于核对路径，不复制进共享说明。多个实例共享临时端口标记，`abridge.port` 不能唯一定位。按项目日志、监听 PID 和进程 `-projectPath` 三者重绑，端口可能自动顺延。Unity MCP 的 `project_path` 是项目下的 Assets，不要与 AIBridge 端口混用。登录涉敏字段不输出。
+
+## 桥接操作
+
+优先用已连接的 Unity MCP 工程工具。Windows 项目有原生 AIBridge 时，可用附带的 `unity_probe.py`。脚本只连接本机回环地址，依赖与示例兼容的桥接协议。没有桥接时检查工程已有入口和日志，不向工程插 C# 或补运行时修改来制造通过。
+
+```powershell
+$bridge = "$skill/scripts/unity_probe.py"
+$instance = @('--project',$cfg.project,'--pid',$unityPid,'--port',$port)
+& $py -B -X utf8 $bridge status @instance
+& $py -B -X utf8 $bridge scene @instance
+# 确认入口场景正确、编译结束后，由 Unity MCP manage_editor play。
+& $py -B -X utf8 $bridge texts @instance --contains 'Panel'
+& $py -B -X utf8 $bridge shot @instance --out "$run/run$number/A-before.png"
+# 在项目自己的测试环境中进行一次授权操作，然后取第二张图。
+& $py -B -X utf8 $bridge shot @instance --out "$run/run$number/A-after.png"
+```
+
+- `status` 核对 playing、compiling、paused、frame、scene、lua。`scene` 通过 MCP 本地 FRAMING=1 协议只读当前场景。本包没有项目专用的登录信息提取和控件点击实现。请用本项目批准的工具核实角色和区服。
+- `texts` 从 UI 文本组件取 active 路径和有限、初步脱敏的文本。先看整屏，遇同名控件或列表复用，检查当前角色对应行、父节点、可交互状态、是否受遮挡。`shot` 只写工程外未使用的 PNG 路径，命名含版本、A/B、步骤和时间。需要视觉验收时按项目规则读 `game-experience-design` 并亲看全图，核对字色、截断、点击区域、角标和遮挡，旧 UI 的非功能差异不提单。
+- 测试机已有控制器可使用工程 AIBridge 的 `ui/tree`、`status`、`ui/texts`、`shot` 和只读 Lua 取样。必要时用脚本模块 `Unity(project, pid, port).bridge("ui", action="tree", root=..., depth=3, limit=300)` 查控件树。`ui` 调用要写明 action，默认可能是 click。不保存完整账号、凭据、聊天记录或未脱敏控制台。
+- 登录角色或区服不匹配、帧不推进、编译中、登录未完成时停写，查独立日志和桥接。连续不同时间采样，排除暂停、加载、限帧和模态窗口。卡死且已允许重启时只处置已核实的目标 PID。布局文件占用先查同工程残留进程，等释放再启动，保留其他项目和布局。无法安全处置时记录阻塞，先跑离线或另一端。禁止通过删锁文件、杀全部 Unity、清空 Library 解决。
+
+## 分层验证
+
+|方式|能说明什么|不能代替什么|
+|---|---|---|
+|源码、表、导出差异|提交包含哪些修复，哪端负责，数据流是否断开|服务器已部署、实际显示|
+|固定 Git SHA 的隔离 Lua|运行原函数，用替身隔离数据库、网络、节点，验证边界、竞态、场次数和结算计算|真实发包、渲染、到账|
+|Unity 模拟数据|真实面板的显示与禁用逻辑，列表刷新、滚动、空态|真实场次下发和多人同步|
+|单端联机|当事端可见的完整操作、回包和持久化|另一端所见|
+|双端联机|同一队伍、同场关联的邀请、接管、结算和历史|未覆盖的模式和阈值|
+
+隔离脚本按项目固定实际的 Lua 依赖版本。按原函数边界提取，核对 SHA、用例输入、桩、期望、实际和随机种子。新提交后重建基线，不套用旧行号和旧脚本的“通过”。差异集中到同一根因，一次登记。UI 模拟数据在独立环境使用，不向测试服发模拟接管、结算或奖励请求。临时补值才能跑通的结果只做定位，恢复后按原生流程重测。
+
+## 双端和对局
+
+A、B 使用独立工程、PID、监听端口、日志与获准测试角色。第二端若设置 `AIBRIDGE_PORT`，仅在该子进程的环境中设置。按当前登录数据分别核对，不复用第一端的结果。没有现成关系时，只有在本次授权范围内建立隔离测试关系。避免触碰真人、真实资产和旧号的免费次数。
+
+1. 开局前存双方在队状态、角色和关系基线。记录队伍或对局标识，现场证据用 A/B 别名。按正常邀请、确认、匹配、选人、Loading、实战的顺序走。用户要求验进局时，不能以进入匹配或选人就判通过。
+2. 实战记录进局时间、英雄、分路、技能、状态切换、局内消息。使用游戏支持且用户允许的半自动，先核对英雄资格和实际启用状态。未支持时不强开。战斗异常与控制问题分别留证。
+3. 接管、离队或重连对照同一场前后数据。实战结束等双方结算、历史战绩、奖励和关系数据刷新，必要时重新登录。对比例阈值跑低于、等于、高于三档。区分服务端返回、客户端展示、最终持久化。仍在等待、模拟或拿不到双方数据，按实际证据层级填写。
+4. 保留到达阶段、时间、触发步骤、实际与预期、证据路径。恢复测试状态，避免遗留队伍或自行改动之后的用户会话。

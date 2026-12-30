@@ -1,0 +1,34 @@
+{
+  "branch": "qa-feature",
+  "zone": "900",
+  "project": "C:/lab/qa-feature",
+  "svn_relative": "^/branches/qa-feature",
+  "repos": {
+    "client": "C:/lab/client",
+    "server": "C:/lab/server",
+    "cpp": "C:/lab/battle"
+  },
+  "jenkins": "https://ci.example.invalid/job/test/job/feature/",
+  "params": {
+    "BranchExt": "qa-feature(900)",
+    "BuildAppExt": "不打包"
+  },
+  "automation_authors": [
+    "jenkins"
+  ],
+  "automation_prefixes": [
+    "[jenkins][build]"
+  ],
+  "sheet": {
+    "title": "BUG",
+    "prefix": "QA",
+    "owners": {},
+    "url": ""
+  },
+  "assignment": {
+    "source_url": "",
+    "tab": "",
+    "feature": "示例功能-",
+    "jira_base": "https://issues.example.invalid"
+  }
+}
