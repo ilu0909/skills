@@ -86,7 +86,7 @@ Windows 使用 npm 安装时，若 PATH 只有 `dws.cmd`，分工脚本会在该
 
 ## 5. Unity MCP 安装和接入
 
-工程、Play 和场景操作优先用 Unity MCP，游戏内界面、输入和取证优先用工程 AIBridge。两者可独立使用。其次用命令行、脚本、日志和获准的 API。Computer Use、`@oai/sky` 和桌面键鼠模拟默认禁用，工作区禁止时始终禁止。
+在游戏内优先用 AIBridge，操作编辑器优先用 Unity MCP。可结合命令行、API 和日志核验状态。需要操作窗口时，可[自动切换到 Computer Use](references/unity.md#通用工具策略)，连续截图或录屏均不限次数。
 
 1. 从 `ProjectSettings/ProjectVersion.txt` 确认编辑器完整版本。用 [Unity Hub](https://unity.com/download) 安装同版 Editor 和对应平台组件，检查许可。工程已指定 Android 时同步安装对应平台支持，沿用项目要求的 SDK、NDK 和 JDK。
 2. 先看 `Packages/manifest.json`、`packages-lock.json` 和本地包。已有 `com.coplaydev.unity-mcp` 时恢复项目锁定版本。`file:` 引用须相对 manifest 所在目录解析，缺本地包时从同一工程版本补齐。仅在允许新增插件的工程，通过 Package Manager 的 Add package from git URL 填入 `https://github.com/CoplayDev/unity-mcp.git?path=/MCPForUnity#<项目指定版本>`。以 [MCP for Unity 的安装说明](https://github.com/CoplayDev/unity-mcp) 和锁定版本 README 为准。
@@ -105,7 +105,7 @@ Get-NetTCPConnection -State Listen -OwningProcess $unityPid | Select-Object Loca
 & $py -B -X utf8 "$skill/scripts/unity_probe.py" status --project $cfg.project --pid $unityPid --port $port
 ```
 
-检查场景、编译和暂停状态。无监听先看编译错误与组件版本，进程重启后重新绑定。登录后再核服号与角色。探测通过不代表真实联机或实战已通过。桥接断连或找不到控件时先按 [Unity 实测与证据](references/unity.md) 排查连接与实例归属，仍不可用就把该步标为阻塞，不自动改用桌面键鼠模拟。
+检查场景、编译和暂停状态。没有监听端口时先查编译错误与组件版本。进程重启后重新绑定，登录后再核实服号与角色。探测通过后仍需验证真实联机和实战。
 
 ## 7. Jenkins 环境与权限验证
 
