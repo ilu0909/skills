@@ -47,6 +47,15 @@ exit $reader.ExitCode
 """
 
 
+class MissingSheet(ValueError):
+    pass
+
+
+def sheet_missing(message):
+    return isinstance(message,str) and bool(re.search(
+        r"\b(?:sheet[ _-]?not[ _-]?found|sheet[ _-]?not[ _-]?exist)\b|找不到页签|工作表不存在|页签不存在",message,re.I))
+
+
 def dws(*args):
     env = {k:v for k,v in os.environ.items() if not k.startswith("UNITY_QA_")}
     cmd = [dws_program(), *args, "--format", "json"]
@@ -69,10 +78,17 @@ def dws(*args):
             if args[:2] not in reads and args[:3]!=("sheet","range","read"):
                 raise
             require(timeout==45, "DWS 两次读取超时，请留存范围并核对原表")
+    sheet_read=args[:2] in (("sheet","info"),("sheet","csv-get"))
+    if sheet_read and raw.returncode and any(sheet_missing((getattr(raw,k,b"") or b"").decode("utf-8","replace"))
+                                             for k in ("stdout","stderr")):
+        raise MissingSheet("只读请求未找到原页签")
     require(raw.returncode == 0, "DWS 操作未确认，按同一账号核对权限与结果，不自动重试写入")
     obj = json.loads(raw.stdout.decode("utf-8-sig"))
     data = obj.get("result", obj.get("data", obj))
     for v in (obj, data):
+        if sheet_read and isinstance(v,dict) and (v.get("ok") is False or v.get("success") is False or v.get("error")):
+            if any(sheet_missing(str(v.get(k,""))) for k in ("message","error","code","errorCode")):
+                raise MissingSheet("只读请求未找到原页签")
         require(isinstance(v, dict) and v.get("ok") is not False and v.get("success") is not False
                 and v.get("complete") is not False and not v.get("failures") and not v.get("hasMore")
                 and not v.get("truncationReasons") and not v.get("error")
@@ -108,16 +124,38 @@ def sheet_target(link, title):
     return ("--node",link,"--sheet-id",hits[0])
 
 
-def read_part(target, start, end, column="G"):
+def confirm_sheet(target):
+    require(len(target)==4 and target[::2]==("--node","--sheet-id") and target[3],
+            "需先确定文件和页签 ID")
+    tabs=dws("sheet","+list-sheets","--node",target[1])["sheets"]
+    require(sum(t.get("sheetId")==target[3] for t in tabs)==1,"原页签不存在或不唯一，停止回读")
+
+
+def read_part(target, start, end, column="G", recover=True):
     area = f"A{start}:{column}{end}"
-    reply = dws("sheet","csv-get",*target,"--range",area)
+    try:
+        reply = dws("sheet","csv-get",*target,"--range",area)
+    except MissingSheet:
+        if not recover:
+            raise
+        confirm_sheet(target)
+        mid=(start+end)//2
+        rows=read_part(target,start,mid,column,False)
+        if mid<end:
+            rows.update(read_part(target,mid+1,end,column,False))
+        return rows
     rows = parse_reply(reply, area)
     require(list(rows) == list(range(start,end+1)), "回读缺行，请核对范围")
     return rows
 
 
 def rows_of(target, column="G"):
-    last = int(dws("sheet","info",*target)["nonEmptyRange"]["lastRow"])
+    try:
+        info=dws("sheet","info",*target)
+    except MissingSheet:
+        confirm_sheet(target)
+        info=dws("sheet","info",*target)
+    last = int(info["nonEmptyRange"]["lastRow"])
     require(last > 0, "空页签")
     rows = {}
     for first in range(1,last+1,150):

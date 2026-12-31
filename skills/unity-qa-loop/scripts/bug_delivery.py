@@ -8,8 +8,11 @@ import re
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
-from audit_sheet import (HEADER, IMAGE_HEADER, LEGACY_HEADER, PROGRESS, bug_cells, cell_images,
-                         header, image_value, log_cell)
+from audit_sheet import (HEADER, IMAGE_HEADER, LEGACY_HEADER, PROGRESS, bug_cells, cell_images, cells,
+                         header, image_value, log_cell, progress_values, verify_tabs, WITH_DESIGN, DESIGN_COLOR,
+                         raw_image, raw_log)
+from feature_cases import instant
+from log_evidence import checked_links
 from watch_build import load, require
 
 
@@ -56,11 +59,11 @@ def target(data, mode):
     return node
 
 
-def book(file):
+def book(file, case_sheet=None):
     from openpyxl import load_workbook
     w = load_workbook(file,data_only=False)
     try:
-        require(w.sheetnames==["BUG"], "只允许一个 BUG 页，请核对模板")
+        verify_tabs(w,case_sheet)
         sh = w["BUG"]
         header(sh)
         return sh
@@ -90,7 +93,7 @@ def media(file):
 def regression(data, source):
     require(data["source"].get("exportId")==data["source"]["id"] and data["source"].get("complete") is True,
             "重点回归清单必须来自同一功能旧表的完整导出")
-    sh = book(source)
+    sh = book(source,data["source"].get("caseSheet"))
     names = header(sh)
     images = cell_images(source) if names!=LEGACY_HEADER else {}
     rows = []
@@ -104,6 +107,171 @@ def regression(data, source):
             rows.append(item)
     return dict(sourceId=data["source"]["id"],sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
                 cases=rows)
+
+
+def item_case(data):
+    config=data.get("caseTemplate")
+    if (data.get("source") or {}).get("caseSheet"):
+        require(config,"原表含用例页，需核实本轮用例原件后再交付")
+    name=data["target"].get("caseSheet")
+    require(not config and not name or config and text(name) and config["targetSheet"]==name,
+            "请明确用例页及本轮确认的 Excel 原件")
+    return name
+
+
+def compare_cases(old, sh, spec):
+    # 按本轮原件定位表头和编号。不可从编号推测行号，也不向用例页增加辅助列。
+    from openpyxl.utils import get_column_letter
+    def layout(s):
+        return (s.max_row,s.max_column,s.freeze_panes,
+                s.sheet_format.defaultColWidth,s.sheet_format.defaultRowHeight,
+                {str(r) for r in s.merged_cells.ranges},
+                {(d.min,d.max):(d.width,d.hidden) for d in s.column_dimensions.values()},
+                {n:(d.height,d.hidden) for n,d in s.row_dimensions.items() if d.height or d.hidden})
+    require(layout(old)==layout(sh),"用例页范围、合并、冻结或宽高改变")
+    ids={}
+    mutable=set()
+    if spec is not None:
+        names=spec["headers"]
+        require(names and all(text(n) for n in names) and len(set(names))==len(names)
+                and spec["idHeader"] in names,"需要唯一的原始表头和用例编号列")
+        heads=[n for n,row in enumerate(old.iter_rows(values_only=True),1)
+               if cells(row[:len(names)])==tuple(names)]
+        require(len(heads)==1,"原件表头变化或不唯一，重新定位用例页")
+        index=names.index(spec["idHeader"])+1
+        for n in range(heads[0]+1,old.max_row+1):
+            c=old.cell(n,index)
+            if c.value is None or str(c.value).strip()=="" or c.data_type=="f":
+                continue
+            key=str(c.value).strip()
+            require(key not in ids,"原件用例编号重复，请重新核对")
+            ids[key]=n
+        require(ids,"没有可定位的用例编号")
+        selected=spec.get("editable",[])
+        require(set(selected)<=set(names)-{spec["idHeader"]},"可回填范围只能是核实过的非编号列")
+        mutable={(n,names.index(k)+1) for k in selected for n in ids.values()}
+    formulas=0
+    for i,j in set(old._cells)|set(sh._cells):
+        a,b=old.cell(i,j),sh.cell(i,j)
+        address=get_column_letter(j)+str(i)
+        if a.data_type=="f":
+            formulas+=1
+        if (i,j) not in mutable or "f" in (a.data_type,b.data_type):
+            require((a.value,a.data_type)==(b.value,b.data_type),address+" 用例内容或公式改变")
+        require(all(getattr(a,k)==copy(getattr(b,k)) for k in ("font","alignment","fill","border","number_format")),
+                address+" 用例格式改变")
+    return dict(count=len(ids),rows=ids,formulas=formulas,merged=len(old.merged_cells.ranges))
+
+
+def verify_cases(data, sh):
+    from openpyxl import load_workbook
+    name=item_case(data)
+    if not name:
+        return {}
+    spec=data["caseTemplate"]
+    original=Path(spec["path"])
+    require(original.is_absolute() and hashlib.sha256(original.read_bytes()).hexdigest()==spec["sha256"],
+            "用例原件已修订，重新确认表头、版本和编号")
+    w=load_workbook(original,data_only=False)
+    try:
+        result=compare_cases(w[spec["sourceSheet"]],sh.parent[name],spec)
+    finally:
+        w.close()
+    require(hashlib.sha256(original.read_bytes()).hexdigest()==spec["sha256"],"核验期间用例原件有变化")
+    return result
+
+
+def verified_row(data):
+    # 对照两次独立回读。只有单格写入能避免空对象破坏原生图片或富文本链接。
+    before,after=data["before"],data["after"]
+    n=data["row"]
+    require(type(n) is int and n>=2 and text(data.get("id")) and text(data.get("sheetId")),"缺少本轮定位")
+    require(text(data.get("bug")) and type(data.get("includeDesign",False)) is bool,"缺少问题编号或状态口径无效")
+    for snap in (before,after):
+        require(isinstance(snap.get("values"),list) and snap["id"]==data["id"] and snap["sheetId"]==data["sheetId"] and snap["row"]==n and
+                len(snap["values"])==len(HEADER) and snap["values"][0]==data["bug"],"回读文件、行号或编号不符")
+    a,b=before["values"],after["values"]
+    require(raw_image(before["image"],n)==raw_image(after["image"],n),"C 列原图或尺寸变化")
+    return n,a,b
+
+
+def verify_content(data, with_image):
+    # 追加九格或续写 E 后独立回读。补图仅与这一时点比较，不再要求 C 为空。
+    n,bug=data["row"],data["bug"]
+    require(type(n) is int and n>=2 and all(text(data.get(k)) for k in ("id","sheetId","bug")),
+            "需核实表、页签、行号和唯一编号")
+    def cells_at(snap):
+        values=snap["values"]
+        require(all(snap.get(k)==data[k] for k in ("id","sheetId","row"))
+                and isinstance(values,list) and len(values)==len(HEADER) and all(isinstance(v,str) for v in values)
+                and raw_log(snap["log"],n)[0]==values[5],"表格、行号、九格或日志显示值不符")
+        return values
+    old,read=data["before"],data["after"]
+    a,b=cells_at(old),cells_at(read)
+    require(instant(old["at"])<instant(data["writtenAt"])<instant(read["at"])
+            and b[0]==bug and read.get("unique") is True and b==data["expected"]
+            and raw_image(old["image"],n)==raw_image(read["image"],n)
+            and raw_log(old["log"],n)==raw_log(read["log"],n),"先独立回读文字、原图和日志，再决定是否补图")
+    if data["ranges"]==["append"]:
+        require(not any(a) and raw_image(old["image"],n) is None and b[2]==b[5]==""
+                and text(b[1]) and text(b[4]) and b[7] in WITH_DESIGN,"新增前须核实空行，追加仅写文字")
+    else:
+        require(data["ranges"]==["E"+str(n)] and old.get("unique") is True and text(b[4])
+                and a==b[:4]+[a[4]]+b[5:],"续写时仅允许更改同一编号 E 格")
+    empty=not b[2] and raw_image(read["image"],n) is None
+    if not with_image:
+        require("imageWrite" not in data,"文字核对必须在补图之前独立完成")
+        return dict(bug=bug,row=n,verified=True,image_empty=empty)
+    step=data["imageWrite"]
+    final=step["after"]
+    c=cells_at(final)
+    require(empty and step["range"]=="C"+str(n) and final.get("unique") is True
+            and instant(read["at"])<instant(step["writtenAt"])<instant(final["at"]),
+            "原截图格非空、位置变化或未先回读文字，停止写入")
+    require(raw_image(final["image"],n) is not None and (not c[2] or image_value(c[2]))
+            and c==b[:2]+[c[2]]+b[3:] and raw_log(read["log"],n)==raw_log(final["log"],n),
+            "截图未核实、链接或其他列变化，勿重发")
+    colors=dropdown(read,n,"H",single=True)
+    require(tuple(colors)==WITH_DESIGN and b[7] in colors and colors==dropdown(final,n,"H",single=True),
+            "进度单选或五档颜色发生变化")
+    return dict(bug=bug,row=n,verified=True,image_present=True)
+
+
+def verify_log_fill(data, links):
+    # LOG地址单独补写。CSV 的显示标题不代表真实链接，空白截图格也可能含原图。
+    n,a,b=verified_row(data)
+    before,after=data["before"],data["after"]
+    require(data["ranges"]==["F"+str(n)] and not a[5] and raw_log(before["log"],n)==("",""),
+            "只允许单格补空白日志，已有内容先核对，勿重复写")
+    display,url=raw_log(after["log"],n)
+    require(text(display) and text(url) and display!=url and links.get(data["bug"])==url
+            and b==a[:5]+[display]+a[6:],"日志目标、标题或其他列与核验记录不一致")
+    first=dropdown(before,n,"H",single=True)
+    current=dropdown(after,n,"H",single=True)
+    require(tuple(first)==WITH_DESIGN and first==current and b[7] in current,
+            "五档进度、单选或原有配色不符")
+    return dict(bug=data["bug"],row=n,verified=True)
+
+
+def verify_retest(data):
+    n,a,b=verified_row(data)
+    before,after=data["before"],data["after"]
+    require(raw_log(before["log"],n)==raw_log(after["log"],n) and raw_log(after["log"],n)[0]==a[5]==b[5],
+            "F 列地址或显示文字变化")
+    first=dropdown(before,n,"H")
+    current=dropdown(after,n,"H")
+    require(a[7] in first and b[7] in current and all(current.get(k)==v for k,v in first.items()),
+            "原有状态或配色丢失")
+    if data.get("includeDesign") is True:
+        require(tuple(current)==WITH_DESIGN,"未继承五档进度")
+    expected=list(a)
+    edits=data["changes"]
+    require(edits and set(edits)<={"E","H"} and all(text(v) for v in edits.values()),"复测仅改 E、H")
+    require(data["ranges"]==[k+str(n) for k in ("E","H") if k in edits],"每次只能写单格，按 E、H 顺序分开提交")
+    for k,value in edits.items():
+        expected[ord(k)-ord("A")]=value
+    require(b==expected,"写回结果或其他列发生变化，请核对原件，勿重复写")
+    return dict(bug=data["bug"],row=n,verified=True)
 
 
 def compare_template(old, sh, last):
@@ -147,16 +315,45 @@ def compare_template(old, sh, last):
             require(a.alignment.wrap_text==b.alignment.wrap_text, f"{b.coordinate} 换行改变")
 
 
-def dropdown(item, last, column):
+def verify_progress(data):
+    # 新行可能只继承四项。与同页实读的五档单选逐项比，不预设原四色。
+    reference,current=data["reference"],data["current"]
+    n=data["row"]
+    require(type(n) is int and n>=3 and text(data.get("id")) and text(data.get("sheetId"))
+            and text(data.get("bug")),"缺少新增行定位")
+    for snap in (reference,current):
+        require(snap["id"]==data["id"] and snap["sheetId"]==data["sheetId"]
+                and snap["dropdown"].get("colorValueMap"),"须同页回读两格及颜色映射")
+    require(type(reference["row"]) is int and 2<=reference["row"]<n and current["row"]==n
+            and current["bug"]==data["bug"],"参考行、当前行或问题编号不符")
+    previous=dropdown(reference,reference["row"],"H",single=True)
+    new=dropdown(current,n,"H",single=True)
+    require(tuple(previous)==WITH_DESIGN,"请先核实同页含设计如此的参考行")
+    require(new==previous,"新行缺项或颜色不符，核对原五档后仅补本行并重读")
+    return dict(bug=data["bug"],row=n,verified=True)
+
+
+def dropdown(item, last, column, single=False):
     # 列由源表表头确定。副本必须按迁移后的 H 列单独回读。
     rule = item["dropdown"]
     require(rule.get("column")==column, "进度下拉应在 "+column+" 列")
-    require(rule["first"]==2 and rule["last"]>=last and rule.get("continuous") is True
-            and rule.get("multi") is False, "进度下拉不连续、范围不足或开启多选")
+    if single:
+        require(rule["first"]==rule["last"]==last and rule.get("multi") is False,"请核对当行进度单格和单选")
+    else:
+        require(rule["first"]==2 and rule["last"]>=last and rule.get("continuous") is True
+                and rule.get("multi") is False, "进度下拉不连续、范围不足或开启多选")
     options = rule["options"]
-    require([o["value"] for o in options]==list(PROGRESS), "进度应为四档单选")
+    values=tuple(o["value"] for o in options)
+    require(values in (PROGRESS,WITH_DESIGN),"进度选项缺失或顺序不一致")
     require(all(re.fullmatch("#[0-9a-fA-F]{6}",o["color"]) for o in options), "进度颜色缺失")
-    return [o["color"].lower() for o in options]
+    colors={o["value"]:o["color"].upper() for o in options}
+    if "colorValueMap" in rule or values==WITH_DESIGN:
+        actual=rule.get("colorValueMap")
+        require(isinstance(actual,dict) and
+                ({k:str(v).upper() for k,v in actual.items()}==colors or
+                 len(actual)==len(colors) and {v:str(k).upper() for k,v in actual.items()}==colors),
+                "请从同格 options.colorValueMap 核对所有进度色值")
+    return colors
 
 
 def owner_dropdown(item, last, column):
@@ -165,7 +362,7 @@ def owner_dropdown(item, last, column):
             and rule.get("continuous") is True and rule.get("multi") is False,
             "请核对 "+column+" 列修复人员下拉、覆盖范围和单选设置")
     options = rule.get("options",[])
-    require(options and all(text(o.get("value")) and o["value"] not in PROGRESS for o in options)
+    require(options and all(text(o.get("value")) and o["value"] not in WITH_DESIGN for o in options)
             and len({o["value"] for o in options})==len(options), "修复人员下拉选项缺失、重复或与进度混用")
     return {o["value"]:o.get("color") for o in options}
 
@@ -190,8 +387,9 @@ def empty_table(sh, file, names):
 
 
 def inspect_table(data, mode, file, source=None):
-    sh = book(file)
+    sh = book(file,item_case(data))
     require(header(sh)==HEADER, "七、八列旧表只读，须在新副本补齐 C 问题截图和 F LOG地址")
+    verify_cases(data,sh)
     item = data["target"]
     require(item.get("complete") is True and item.get("exportId")==item["id"],
             "须从同一表格完整回读并导出")
@@ -202,16 +400,22 @@ def inspect_table(data, mode, file, source=None):
         require(item.get("empty") is True, "未完整确认表体和旁列为空")
         empty_table(sh,file,HEADER)
     colors = dropdown(item,last,"H")
+    if data.get("includeDesign") is True:
+        require(tuple(colors)==WITH_DESIGN,"新表缺设计如此")
+    if mode=="create" and "设计如此" in colors:
+        require(colors["设计如此"]==DESIGN_COLOR,"新模板设计如此颜色不符")
     owners = owner_dropdown(item,last,"I") if item.get("ownerDropdown") else {}
     if mode=="copy":
-        old = book(source)
+        old = book(source,data["source"].get("caseSheet"))
         names = header(old)
         require(last>=max((c.row for c in old._cells.values() if c.column<=len(names) and c.value is not None),
                           default=1), "检查范围未覆盖旧问题行")
         old_last = data["source"]["dropdown"]["last"]
         require(last>=old_last, "检查范围未覆盖模板进度列")
-        require(colors==dropdown(data["source"],old_last,"ABCDEFGHI"[names.index("进度")]),
-                "四档下拉颜色与模板不一致")
+        old_colors=dropdown(data["source"],old_last,"ABCDEFGHI"[names.index("进度")])
+        require(all(colors.get(k)==v for k,v in old_colors.items()),"原进度下拉丢失或色值变化")
+        if "设计如此" in colors and "设计如此" not in old_colors:
+            require(colors["设计如此"]==DESIGN_COLOR,"模板新增的设计如此颜色不符")
         require(bool(owners)==bool(data["source"].get("ownerDropdown")), "请保留原表修复人员的输入方式")
         if owners:
             prior = owner_dropdown(data["source"],old_last,"ABCDEFGHI"[names.index("修复人员")])
@@ -231,6 +435,8 @@ def inspect_table(data, mode, file, source=None):
         require(all(sh.cell(n,i).alignment.wrap_text for i in (2,4,5,7)), f"第 {n} 行正文未换行")
         for rule in rules:
             column = "H" if all(t in (rule.formula1 or "") for t in PROGRESS) else "I"
+            if f.coordinate in rule.cells:
+                require(progress_values(rule.formula1)==tuple(colors),"导出进度选项与实际回执不符 "+f.coordinate)
             require(not any(f"{col}{n}" in rule.cells for col in "ABCDEFGHI" if col!=column),
                     "进度和修复人员下拉应分别位于 H 和 I")
 
@@ -276,12 +482,14 @@ def review(snapshot, outcomes):
     require(outcomes.get("sourceId")==snapshot["sourceId"], "回归结果来源不符")
     rows = outcomes["results"]
     require(isinstance(rows,dict) and set(rows)<=set(ids), "仅按旧表编号记录重点回归")
-    groups = {label:[] for label in ("复现","通过","阻塞","未测")}
+    groups = {label:[] for label in ("复现","通过","设计如此","阻塞","未测")}
     for key in ids:
         row = rows.get(key,{"status":"未测"})
         label = row["status"]
         require(label in groups, "回归结论不明 "+key)
-        if label in ("通过","复现"):
+        if label=="设计如此":
+            require(text(row.get("reason")), "缺少需求确认依据 "+key)
+        if label in ("通过","复现","设计如此"):
             require(text(row.get("version")) and text(row.get("evidence")), "缺少本轮版本或证据 "+key)
         if label=="阻塞":
             require(text(row.get("reason")), "缺少阻塞原因 "+key)
@@ -289,7 +497,19 @@ def review(snapshot, outcomes):
     return dict(total=len(ids),groups=groups,complete=not(groups["阻塞"] or groups["未测"]))
 
 
-def check(data, stage, file=None, source=None, archive=None, outcomes=None):
+def check(data, stage, file=None, source=None, archive=None, outcomes=None, links=None):
+    if stage in ("content","image"):
+        return verify_content(data,stage=="image")
+    if stage=="log":
+        require(links,"需要核实过的后台日志链接")
+        return verify_log_fill(data,links)
+    if stage=="progress":
+        return verify_progress(data)
+    if stage=="retest":
+        return verify_retest(data)
+    if stage=="cases":
+        require(file and item_case(data),"请提供本轮表导出和用例原件")
+        return verify_cases(data,book(file,item_case(data)))
     mode = plan(data)
     result = {"type":"axls","mode":mode,"stage":stage}
     if stage=="plan":
@@ -312,7 +532,10 @@ def check(data, stage, file=None, source=None, archive=None, outcomes=None):
         require(mode=="copy", "禁止清空复用表或原表")
         require(data["target"].get("exportId")==node and data["target"].get("complete") is True,
                 "复制后须完整回读副本，核对导出来源")
-        old,sh = book(source),book(file)
+        case=data["source"].get("caseSheet")
+        old,sh = book(source,case),book(file,case)
+        if case:
+            compare_cases(old.parent[case],sh.parent[case],None)
         if stage=="before-insert":
             names = header(sh)
             require(header(old)!=HEADER and len(header(old))<=len(names)<len(HEADER),
@@ -331,14 +554,19 @@ def check(data, stage, file=None, source=None, archive=None, outcomes=None):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
-    p.add_argument("stage",choices=("plan","archive","before-clear","before-insert","check","share","sent","review"))
+    p.add_argument("stage",choices=("plan","archive","before-clear","before-insert","check","share","sent","review","cases","retest","progress","log","content","image"))
     p.add_argument("--receipt",type=Path,required=True,help="按钉钉操作页整理的本轮私有回读")
     p.add_argument("--source",type=Path,help="已核实旧表的 XLSX 导出")
     p.add_argument("--archive",type=Path,help="本机重点回归清单 JSON")
     p.add_argument("--xlsx",type=Path,help="当前目标表的独立 XLSX 导出")
     p.add_argument("--outcomes",type=Path,help="按旧编号填写的本轮回归结果 JSON")
+    p.add_argument("--profile",type=Path,help="仅 log 使用本轮私有日志配置")
+    p.add_argument("--proof",type=Path,help="仅 log 使用逐问题日志凭据")
     a = p.parse_args()
-    print(json.dumps(check(load(a.receipt),a.stage,a.xlsx,a.source,a.archive,a.outcomes),ensure_ascii=False))
+    require((a.profile and a.proof) if a.stage=="log" else not (a.profile or a.proof),
+            "仅 log 必须同时指定 --profile 和 --proof")
+    links=checked_links(a.profile,a.proof) if a.stage=="log" else None
+    print(json.dumps(check(load(a.receipt),a.stage,a.xlsx,a.source,a.archive,a.outcomes,links),ensure_ascii=False))
 
 
 if __name__=="__main__":

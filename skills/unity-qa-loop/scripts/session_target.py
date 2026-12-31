@@ -1,5 +1,6 @@
 """按本轮指令和登录界面确定验收服，不覆盖个人配置或构建参数。"""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -7,11 +8,21 @@ import re
 from watch_build import load, require
 
 
+def number(value):
+    return bool(re.fullmatch(r"[1-9][0-9]{0,19}", str(value)))
+
+
+def key_for(zone, ident):
+    if not number(ident):
+        return None
+    return hashlib.sha256((str(zone)+"/"+str(ident)).encode()).hexdigest()[:20]
+
+
 def unique(servers, value):
     value = str(value or "").strip()
     require(value, "缺少服务器编号或名称")
-    number = value.isascii() and value.isdecimal()
-    rows = [r for r in servers if (str(r["id"]) == value if number else
+    numeric = value.isascii() and value.isdecimal()
+    rows = [r for r in servers if (str(r["id"]) == value if numeric else
             value in (r["name"].strip(), re.sub(r"^\d+\s+", "", r["name"].strip())))]
     require(len(rows) == 1, "客户端没有唯一匹配的测试服，按最新完整名称或服号重查")
     r = rows[0]
@@ -47,7 +58,15 @@ def confirm(state, actual_zone, verified_user):
     return dict(state, phase="verified")
 
 
+def started_ticks(value):
+    require(isinstance(value,str) and re.fullmatch(r"[1-9][0-9]{0,18}",value),
+            "缺少有效的 Unity 启动时间，按原实例兼容流程核对或重新绑定")
+    return value
+
+
 def write_state(path, data):
+    if data.get("phase")=="verified":
+        started_ticks(data.get("startedTicks"))
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".new")
     with tmp.open("x", encoding="utf-8") as out:

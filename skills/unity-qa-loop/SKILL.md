@@ -7,6 +7,8 @@ description: 通用 Unity 功能测试。按本轮策划案、用例和历史问
 
 换机后做双端联调或离线演练，按 [双端预检与离线运行时自检](references/unity.md) 运行 `dual_probe.py` 和 `virtual_smoke.py`。分别记录工具自检、隔离用例和实际联机结果。
 
+多端邀请、状态刷新、实际输入、接管与结算可按[本轮用例](references/feature-cases.md)选择检查项。先核实运行版本和前置条件，再对同一角色、队伍或场次取证。缺少证据时列为阻塞。复测按[表格回读步骤](references/dingtalk.md)分别写单格并复核图片、日志和进度。
+
 ## 操作方式
 
 同一套[操作方式](references/unity.md#通用工具策略)适用于单端、双端和持续回归。

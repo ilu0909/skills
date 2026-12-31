@@ -19,6 +19,25 @@ IMAGE_HEADER = HEADER[:5]+HEADER[6:]
 LEGACY_HEADER = IMAGE_HEADER[:2]+IMAGE_HEADER[3:]
 HEADERS = (HEADER,IMAGE_HEADER,LEGACY_HEADER)
 PROGRESS = ("待处理", "修复中", "待复测", "已通过")
+WITH_DESIGN = (*PROGRESS,"设计如此")
+DESIGN_COLOR = "#DDE4ED"
+
+
+def verify_tabs(workbook, case_sheet=None):
+    expected=["BUG"]
+    if case_sheet:
+        if not isinstance(case_sheet,str) or not case_sheet.strip() or case_sheet=="BUG":
+            raise ValueError("请指定独立用例页")
+        expected.append(case_sheet)
+    if sorted(workbook.sheetnames)!=sorted(expected):
+        raise ValueError("页签与预期不符，请核实原表，不要自动删除页签")
+
+
+def progress_values(formula):
+    if not isinstance(formula,str):
+        return ()
+    values=tuple(x.strip() for x in formula.strip().strip('"').split(","))
+    return values if values in (PROGRESS,WITH_DESIGN) else ()
 
 
 def cells(values):
@@ -71,7 +90,15 @@ def cell_images(file):
             folder,relfile = posixpath.split(parts["richValueRel"])
             relations = {r.attrib["Id"]:r for r in xml(folder+"/_rels/"+relfile+".rels")
                          if r.get("Type","").endswith("/image")}
-            nodes = xml(parts["worksheet"]).findall(".//{*}c[@vm]")
+            # 有用例页时必须按 BUG 页的关系 ID 定位，不能取最后一个 worksheet。
+            sheets=xml("xl/workbook.xml").findall("{*}sheets/{*}sheet")
+            ids=[v for sh in sheets if sh.get("name")=="BUG"
+                 for k,v in sh.attrib.items() if k.endswith("}id")]
+            paths=[target("xl",r) for r in xml("xl/_rels/workbook.xml.rels")
+                   if len(ids)==1 and r.get("Id")==ids[0] and r.get("Type","").endswith("/worksheet")]
+            if len(paths)!=1:
+                raise ValueError("无法唯一定位 BUG 页")
+            nodes = xml(paths[0]).findall(".//{*}c[@vm]")
         except (KeyError,ValueError,ET.ParseError):
             return {}
         found = {}
@@ -187,11 +214,13 @@ def raw_image(raw, n):
     return resource,width,height
 
 
-def check_image(file, rows, bid, raw, original=None, before=None):
+def check_image(file, rows, bid, raw, original=None, before=None, expected_row=None):
     hits = [i for i,row in rows.items() if i>1 and row[0]==bid]
     if rows.get(1) not in (HEADER,IMAGE_HEADER) or len(hits)!=1:
         raise ValueError("需要问题截图列及唯一问题编号")
     n = hits[0]
+    if expected_row is not None and expected_row!=n:
+        raise ValueError("原上传行与当前编号不符，请分别核对原格和新行，禁止重发")
     proof = raw_image(raw,n)
     if before is not None and proof!=raw_image(before,n):
         raise ValueError("原图或显示尺寸改变，请核实该行")
@@ -263,15 +292,15 @@ def log_cell(cell):
     return url
 
 
-def read_excel(file, log_targets=None):
+def read_excel(file, log_targets=None, case_sheet=None):
     from openpyxl import load_workbook
     w = load_workbook(file, data_only=False)
     try:
-        if w.sheetnames != ["BUG"]:
-            raise ValueError("页签与预期不符，请核实原表，不要自动删除页签")
+        verify_tabs(w,case_sheet)
         sh = w["BUG"]
         rows, issues = {}, []
         rules = sh.data_validations.dataValidation
+        current=None
         names = header(sh)
         images = cell_images(file) if names!=LEGACY_HEADER else {}
         if any(sh.cell(1, i).value for i in range(len(names)+1, sh.max_column+1)):
@@ -297,8 +326,10 @@ def read_excel(file, log_targets=None):
             if (f.alignment.horizontal, f.alignment.vertical) != ("center", "center"):
                 issues.append(f"{f.coordinate} 未水平垂直居中")
             options = [v.formula1 for v in rules if v.type=="list" and f.coordinate in v.cells]
-            if not options or not any(all(s in (v or "") for s in PROGRESS) for v in options):
-                issues.append(f"{f.coordinate} 请核对四档下拉或引用范围")
+            values=progress_values(options[0]) if len(options)==1 else ()
+            if not values or (f.value and f.value not in values) or (current and values!=current):
+                issues.append(f"{f.coordinate} 请核对进度单选、选项是否漏继承或引用范围")
+            current=current or values
             if any(v.type=="list" and all(s in (v.formula1 or "") for s in PROGRESS)
                    and any(c.coordinate in v.cells for c in row if c!=f) for v in rules):
                 issues.append(f"第 {n} 行进度下拉应只在 {f.column_letter} 列")
@@ -336,7 +367,7 @@ def audit(rows, owners=(), ids=(), links=None, raw_logs=None, log_targets=None):
                 issues.append(f"F{n} 与后台、单格或导出记录不一致")
         elif names==HEADER and links is not None and bid in links:
             issues.append(f"F{n} 有核验记录但未读到日志链接")
-        if not all(fields[k] for k in LEGACY_HEADER) or status not in PROGRESS:
+        if not all(fields[k] for k in LEGACY_HEADER) or status not in WITH_DESIGN:
             issues.append(f"第 {n} 行缺字段或进度非法")
         if bid in index:
             issues.append(f"第 {n} 行与第 {index[bid]} 行编号重复")
@@ -376,10 +407,12 @@ def matching_log(n, display, expected, raw, targets):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--xlsx", type=Path)
+    ap.add_argument("--case-sheet",help="经核实的附带用例页名称，格式另用 bug_delivery cases 核对")
     ap.add_argument("--reply", type=Path, help="dws sheet csv-get --format json 原始返回")
     ap.add_argument("--owner", action="append", default=[])
     ap.add_argument("--id", action="append", default=[])
     ap.add_argument("--image-id",help="唯一 BUG 编号，用于核实该行的原生截图")
+    ap.add_argument("--image-row",type=int,help="发图前的原行号，写图超时回查时防止行号漂移")
     ap.add_argument("--image-raw",type=Path,help="C 单格 range read 的 raw_value 回执")
     ap.add_argument("--image-before",type=Path,help="回填前同一格的回执，用于核实原图未变")
     ap.add_argument("--original",type=Path,help="按本轮原图字节核对导出图片")
@@ -391,15 +424,15 @@ def main():
     if not args.xlsx and not args.reply:
         ap.error("至少使用 --xlsx 或 --reply")
     targets = {} if args.xlsx else None
-    rows, warnings = read_excel(args.xlsx,targets) if args.xlsx else ({},[])
+    rows, warnings = read_excel(args.xlsx,targets,args.case_sheet) if args.xlsx else ({},[])
     image = None
-    if args.image_id or args.image_raw or args.image_before or args.original:
+    if args.image_id or args.image_row is not None or args.image_raw or args.image_before or args.original:
         if not (args.xlsx and args.image_id and args.image_raw):
             ap.error("核实截图需要 --xlsx、--image-id 和 --image-raw")
         def load(path):
             return json.loads(path.read_text(encoding="utf-8-sig")) if path else None
         image = check_image(args.xlsx,rows,args.image_id,load(args.image_raw),args.original,
-                            load(args.image_before))
+                            load(args.image_before),args.image_row)
     if args.reply:
         snapshot = read_csv_reply(args.reply)
         if args.xlsx:

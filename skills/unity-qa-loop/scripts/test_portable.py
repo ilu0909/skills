@@ -101,6 +101,57 @@ class PortableTests(unittest.TestCase):
             dual_probe.serial(clients)
         self.assertNotIn("C",calls)
 
+    def recovery_receipt(self):
+        identity=dict(project="client",branch="trial",pid=7,startedTicks="123",mcpPort=8010)
+        state=dict(identity,mcpOwned=True,mcpReady=True,compiling=False,updating=False,reloading=False,paused=False)
+        dest=dict(scene="Lobby",panel="Main",role_key="user",zone="zone")
+        return dict(controlled=True,existingInstance=True,settingsChanged=False,extraLaunches=0,
+                    expected=dict(identity,**dest,bootScene="Boot",port=8011),
+                    before=dict(state,port=8011,scene="Boot",playing=False,changingPlay=False,clean=True,
+                                loggedIn=False,inBattle=False,bridgeListening=False,otherBridgePorts=[],
+                                shortcutReadable=True),
+                    refresh=dict(via="MCP",pid=7,mcpPort=8010,scope="scripts",compile="request",
+                                 count=1,reloadComplete=True,bridgeReadyBeforePlay=True),
+                    afterPlay=dict(state,**dest,port=8011,rebound=False,portOwned=True,bridgeListening=True,
+                                   lua=True,playing=True,panelVisible=True,testDeployment=True,
+                                   verified_user=True,frames=[5,8]))
+
+    def test_recovery_preflight_and_rebound_are_separate(self):
+        data=self.recovery_receipt()
+        result=dual_probe.review_recovery(data)
+        self.assertEqual(result,dict(phase="play_verified",port_changed=False))
+        data["afterPlay"].update(port=8012,rebound=True)
+        self.assertTrue(dual_probe.review_recovery(data)["port_changed"])
+        data.pop("afterPlay")
+        data.pop("refresh")
+        self.assertTrue(dual_probe.review_recovery(data)["live_recheck_required"])
+
+    def test_recovery_blocks_live_editor_shared_shortcuts_or_redundant_refresh(self):
+        for field,change in (("before",dict(bridgeListening=True)),("before",dict(otherBridgePorts=[8012])),
+                ("before",dict(shortcutReadable=False)),("before",dict(compiling=True)),
+                ("before",dict(clean=False)),("before",dict(playing=True)),("before",dict(inBattle=True)),
+                ("before",dict(mcpOwned=False)),("before",dict(branch="old")),("before",dict(scene="Other")),
+                ("before",dict(project="other")),("refresh",dict(count=2)),("refresh",dict(via="desktop")),
+                ("refresh",dict(scope="all")),("refresh",dict(bridgeReadyBeforePlay=False))):
+            data=self.recovery_receipt()
+            data[field].update(change)
+            with self.subTest(field=field,change=change),self.assertRaises(ValueError):
+                dual_probe.review_recovery(data)
+        for change in (dict(extraLaunches=1),dict(controlled=False),dict(settingsChanged=True)):
+            with self.assertRaises(ValueError):
+                dual_probe.review_recovery(dict(self.recovery_receipt(),**change))
+
+    def test_recovery_play_needs_matching_instance_active_panel_and_frames(self):
+        for change in (dict(port=8012),dict(pid=9),dict(startedTicks="999"),dict(portOwned=False),
+                       dict(bridgeListening=False),dict(mcpPort=3000),dict(role_key="someone"),
+                       dict(zone="other"),dict(scene="Boot"),dict(panel="Dialog"),dict(panelVisible=False),
+                       dict(verified_user=False),dict(playing=False),dict(lua=False),dict(frames=[5,5]),
+                       dict(reloading=True),dict(testDeployment=False),dict(bootError="startup"),dict(tickError="tick")):
+            data=self.recovery_receipt()
+            data["afterPlay"].update(change)
+            with self.subTest(change=change),self.assertRaises(ValueError):
+                dual_probe.review_recovery(data)
+
     def test_serial_stops_on_domain_reload(self):
         u = self.pair()["A"]
         u.scene=Mock(return_value=dict(name="Boot",isLoaded=True,isDirty=False))

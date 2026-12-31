@@ -70,6 +70,253 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len(report["groups"]["未测"]),4)
         self.assertFalse(report["complete"])
 
+    def test_case_sheet_uses_original_ids_and_preserves_layout(self):
+        w=load_workbook(self.file)
+        sh=w.create_sheet("测试用例",0)
+        sh.merge_cells("A1:B1")
+        sh["A1"]="回归"
+        sh["A4"],sh["B4"]="编号","结果"
+        sh["A8"],sh["B8"]=88,"待验证"
+        sh["B10"]="=COUNTA(B5:B8)"
+        sh.column_dimensions["B"].width=24
+        sh.row_dimensions[8].height=39
+        sh.freeze_panes="B5"
+        original=self.file.with_name("original.xlsx")
+        w.save(original)
+        sh["B8"]="符合"
+        w.save(self.file)
+        self.data["target"]["caseSheet"]=sh.title
+        self.data["caseTemplate"]=dict(path=str(original),sha256=delivery.hashlib.sha256(original.read_bytes()).hexdigest(),
+            sourceSheet=sh.title,targetSheet=sh.title,headers=["编号","结果"],idHeader="编号",editable=["结果"])
+        expected=dict(count=1,rows={"88":8},formulas=1,merged=1)
+        self.assertEqual(self.check("cases"),expected)
+        self.check("check")
+        with self.assertRaises(ValueError):
+            audit.read_excel(self.file)
+        audit.read_excel(self.file,case_sheet=sh.title)
+        for cell,value in (("A8",89),("B10","=42"),("C8","新增"),("A4","编号2"),("B8","=1")):
+            v=sh[cell].value
+            sh[cell]=value
+            w.save(self.file)
+            self.reject("cases")
+            sh[cell]=v
+        for k in ("width","merge","height","freeze"):
+            changed=load_workbook(original)
+            sheet=changed[sh.title]
+            if k=="width":
+                sheet.column_dimensions["B"].width=30
+            elif k=="merge":
+                sheet.unmerge_cells("A1:B1")
+            elif k=="height":
+                sheet.row_dimensions[8].height=35
+            else:
+                sheet.freeze_panes=None
+            changed.save(self.file)
+            self.reject("cases")
+            changed.close()
+        w.save(original)
+        self.reject("cases")
+
+    def log_receipt(self):
+        rule=deepcopy(self.data["target"]["dropdown"])
+        rule.update(first=7,last=7)
+        pic=dict(type="image",resourceId="photo",width=64,height=32)
+        before=dict(id="table",sheetId="bugs",row=7,dropdown=rule,
+                    values=["T-7","测试","","步骤","一","","预期","待复测","甲"],
+                    image=dict(rowIndices=[7],colIndices=["C"],cells=[[dict(richText=dict(texts=[pic]))]]),
+                    log=dict(rowIndices=[7],colIndices=["F"],cells=[[{}]]))
+        after=deepcopy(before)
+        link=dict(type="link",text="查看日志",link="https://files.example.test/batch/test.log")
+        after["log"]["cells"]=[[dict(richText=dict(texts=[link]))]]
+        after["values"][5]=link["text"]
+        return dict(id="table",sheetId="bugs",bug="T-7",row=7,before=before,after=after,ranges=["F7"])
+
+    def content_receipt(self,append=True):
+        data=self.log_receipt()
+        read=data["before" if append else "after"]
+        photo=read.pop("image")
+        read.update(at="2025-01-01T00:00:03Z",unique=True,
+                    image=dict(rowIndices=[7],colIndices=["C"],cells=[[{}]]))
+        old=deepcopy(read)
+        old["at"]="2025-01-01T00:00:01Z"
+        if append:
+            old["values"]=[""]*9
+            old["unique"]=False
+        else:
+            old["values"][4]="旧文字"
+        final=deepcopy(read)
+        final.update(at="2025-01-01T00:00:05Z",image=photo)
+        data.update(before=old,after=read,ranges=["append" if append else "E7"],expected=read["values"][:],
+                    writtenAt="2025-01-01T00:00:02Z")
+        return data,dict(range="C7",writtenAt="2025-01-01T00:00:04Z",after=final)
+
+    def test_append_or_extend_read_then_image_with_blank_csv(self):
+        for append in (True,False):
+            data,step=self.content_receipt(append)
+            self.assertTrue(delivery.check(data,"content")["image_empty"])
+            data["imageWrite"]=step
+            self.assertTrue(delivery.check(data,"image")["image_present"])
+            step["after"]["values"][2]="[图片]"
+            self.assertTrue(delivery.check(data,"image")["verified"])
+            with self.assertRaises(ValueError):
+                delivery.check(data,"content")
+
+    def test_image_write_refuses_race_and_lost_evidence(self):
+        for change in ("overlap","early","same","sheet","row","lost","overwrite","wide","text","link",
+                       "color","duplicate","progress","id","first","newtext"):
+            data,step=self.content_receipt(False)
+            data["imageWrite"]=step
+            final=step["after"]
+            if change=="overlap":
+                step["writtenAt"]=data["after"]["at"]
+            elif change=="early":
+                step["writtenAt"]=data["writtenAt"]
+            elif change=="same":
+                final["at"]=step["writtenAt"]
+            elif change=="sheet":
+                final["sheetId"]="another"
+            elif change=="row":
+                final["row"]=8
+            elif change=="lost":
+                final["image"]["cells"]=[[{}]]
+            elif change=="overwrite":
+                data["before"]["image"]=data["after"]["image"]=final["image"]
+            elif change=="wide":
+                step["range"]="C7:H7"
+            elif change=="link":
+                final["log"]["cells"][0][0]["richText"]["texts"][0]["link"]+="x"
+            elif change=="color":
+                final["dropdown"]["colorValueMap"]["待处理"]="#123456"
+            elif change=="duplicate":
+                final["unique"]=False
+            elif change=="first":
+                data["after"]["image"]=final["image"]
+            elif change=="newtext":
+                data["after"]["values"][4]="未确认"
+            else:
+                final["values"][dict(text=4,progress=7,id=0)[change]]="变化"
+            with self.subTest(change=change),self.assertRaises(ValueError):
+                delivery.check(data,"image")
+
+    def test_content_does_not_replace_existing_image_or_log(self):
+        data,step=self.content_receipt(False)
+        data["before"]["image"]=data["after"]["image"]=step["after"]["image"]
+        self.assertFalse(delivery.check(data,"content")["image_empty"])
+        data,step=self.content_receipt(True)
+        data["before"]["image"]=step["after"]["image"]
+        with self.assertRaises(ValueError):
+            delivery.check(data,"content")
+
+    def test_log_fill_single_cell_preserves_native_image_and_five_colors(self):
+        data=self.log_receipt()
+        links={"T-7":"https://files.example.test/batch/test.log"}
+        self.assertTrue(delivery.check(data,"log",links=links)["verified"])
+        for key in ("url","overlap","overwrite","image","color","four","owner","id","status","title"):
+            trial=deepcopy(data)
+            snap=trial["after"]
+            if key=="url":
+                snap["log"]["cells"][0][0]["richText"]["texts"][0]["link"]+="other"
+            elif key=="overlap":
+                trial["ranges"]=["E7:H7"]
+            elif key=="overwrite":
+                trial["before"]["log"]=snap["log"]
+            elif key=="image":
+                snap["image"]["cells"]=[[{}]]
+            elif key=="color":
+                snap["dropdown"]["options"][0]["color"]=snap["dropdown"]["colorValueMap"]["待处理"]="#012345"
+            elif key=="four":
+                snap["dropdown"]["options"].pop()
+                del snap["dropdown"]["colorValueMap"]["设计如此"]
+            else:
+                snap["values"][dict(owner=8,id=0,status=7,title=5)[key]]="其他"
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                delivery.check(trial,"log",links=links)
+        with self.assertRaises(ValueError):
+            delivery.check(data,"log",links={"T-8":links["T-7"]})
+
+    def test_retest_verifies_individual_cells_and_five_options(self):
+        def raw(col,part):
+            return dict(rowIndices=[7],colIndices=[col],cells=[[dict(richText=dict(texts=[part]))]])
+        rule=self.data["target"]["dropdown"]
+        rule["last"]=20
+        before=dict(id="table",sheetId="bugs",row=7,
+                    values=["T-7","测试","","步骤","一","查看日志","预期","待复测","甲"],
+                    image=raw("C",dict(type="image",resourceId="photo",width=64,height=32)),
+                    log=raw("F",dict(type="link",text="查看日志",link="https://files.example.test/batch/test.log")),
+                    dropdown=rule)
+        after=deepcopy(before)
+        after["values"][4]="二"
+        after["values"][7]="设计如此"
+        data=dict(id="table",sheetId="bugs",bug="T-7",row=7,includeDesign=True,before=before,after=after,
+                  changes={"E":"二","H":"设计如此"},ranges=["E7","H7"])
+        self.assertTrue(delivery.verify_retest(data)["verified"])
+        for change in ("wide","lost","image","url","owner","color","multi","four","id","sheet"):
+            other=deepcopy(data)
+            snap=other["after"]
+            if change=="wide":
+                other["ranges"]=["E7:H7"]
+            elif change=="lost":
+                snap["log"]["cells"]=[[{}]]
+            elif change=="image":
+                snap["image"]["cells"][0][0]["richText"]["texts"][0]["resourceId"]="other"
+            elif change=="url":
+                snap["log"]["cells"][0][0]["richText"]["texts"][0]["link"]="https://files.example.test/batch/other.log"
+            elif change=="owner":
+                snap["values"][8]="乙"
+            elif change=="color":
+                snap["dropdown"]["colorValueMap"]["设计如此"]="#FFFFFF"
+            elif change=="multi":
+                snap["dropdown"]["multi"]=True
+            elif change=="four":
+                snap["dropdown"]["options"].pop()
+                del snap["dropdown"]["colorValueMap"]["设计如此"]
+                snap["values"][7]=other["changes"]["H"]="已通过"
+            elif change=="id":
+                snap["values"][0]="T-8"
+            else:
+                snap["sheetId"]="other"
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                delivery.verify_retest(other)
+
+    def test_progress_compares_new_row_to_actual_single_select(self):
+        def cell(row):
+            rule=deepcopy(self.data["target"]["dropdown"])
+            rule.update(first=row,last=row)
+            rule["options"][0]["color"]=rule["colorValueMap"]["待处理"]="#123456"
+            rule["options"][-1]["color"]=rule["colorValueMap"]["设计如此"]="#ACCDEF"
+            return dict(id="table",sheetId="sheet",row=row,bug="T-"+str(row),dropdown=rule)
+        data=dict(id="table",sheetId="sheet",row=7,bug="T-7",reference=cell(6),current=cell(7))
+        self.assertTrue(delivery.check(data,"progress")["verified"])
+        for change in ("four","map","color","fifth","multi","loc","column","sheet","bug","same","source"):
+            trial=deepcopy(data)
+            current=trial["current"]
+            rule=current["dropdown"]
+            if change in ("four","source"):
+                if change=="source":
+                    rule=trial["reference"]["dropdown"]
+                rule["options"].pop()
+                del rule["colorValueMap"]["设计如此"]
+            elif change=="map":
+                rule.pop("colorValueMap")
+            elif change=="color":
+                rule["options"][0]["color"]=rule["colorValueMap"]["待处理"]="#123457"
+            elif change=="fifth":
+                rule["options"][-1]["color"]=rule["colorValueMap"]["设计如此"]="#DDE4ED"
+            elif change=="multi":
+                rule["multi"]=True
+            elif change=="loc":
+                rule["last"]=20
+            elif change=="column":
+                rule["column"]="G"
+            elif change=="sheet":
+                current["sheetId"]="other"
+            elif change=="bug":
+                current["bug"]="T-6"
+            else:
+                trial["reference"]=cell(7)
+            with self.subTest(change=change),self.assertRaises(ValueError):
+                delivery.check(trial,"progress")
+
     def test_new_round_and_priority(self):
         self.assertEqual(self.check("plan")["mode"],"copy")
         self.assertEqual([x["进度"] for x in load(self.archive)["cases"]],list(delivery.PROGRESS))
@@ -79,7 +326,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.check("plan")["mode"],"copy")
         self.data.update(intent="reuse")
         self.reject("plan")
-        self.data.update(newRound=False,target=self.data["source"],name=self.data["source"]["name"])
+        self.data.update(newRound=False,includeDesign=False,target=self.data["source"],name=self.data["source"]["name"])
         self.file.write_bytes(self.old.read_bytes())
         self.assertEqual(self.check("check")["mode"],"reuse")
         self.reject("before-clear")
@@ -99,6 +346,33 @@ class DeliveryTests(unittest.TestCase):
         del report["results"]["T-5"]["evidence"]
         with self.assertRaises(ValueError):
             delivery.review(load(self.archive),report)
+
+    def test_design_decision_keeps_its_own_evidence(self):
+        state=dict(status="设计如此",version="v3",evidence="当前行为")
+        info=dict(sourceId="old-sheet",results={"T-2":state})
+        with self.assertRaises(ValueError):
+            delivery.review(load(self.archive),info)
+        state["reason"]="需求方确认本版本适用"
+        summary=delivery.review(load(self.archive),info)
+        self.assertEqual(summary["groups"]["设计如此"],["T-2"])
+        self.assertEqual(summary["groups"]["通过"],[])
+        self.assertEqual(summary["groups"]["复现"],[])
+
+    def test_mixed_dropdown_rows_and_case_sheet(self):
+        w=load_workbook(self.old)
+        sh=w["BUG"]
+        w.create_sheet("测试用例",0)
+        for n,items in ((2,delivery.WITH_DESIGN),(3,delivery.PROGRESS)):
+            rule=DataValidation(type="list",formula1='"'+",".join(items)+'"')
+            sh.add_data_validation(rule)
+            rule.add("H2" if n==2 else "H3:H5")
+        sh["H2"]="设计如此"
+        w.save(self.file)
+        rows,issues=audit.read_excel(self.file,case_sheet="测试用例")
+        self.assertEqual(rows[2][7],"设计如此")
+        self.assertTrue(any(s.startswith("H3 ") for s in issues))
+        self.assertFalse(any(s.startswith("H2 ") for s in issues))
+        w.close()
 
     def test_no_template(self):
         self.data.pop("source")
@@ -408,6 +682,24 @@ class ImageTests(unittest.TestCase):
         empty.update(rowIndices=[3],returnedRange="C3:C3")
         self.assertFalse(audit.check_image(self.file,rows,"T-3",empty)["present"])
 
+    def test_timeout_checks_original_row_and_resource_before_any_retry(self):
+        self.embed()
+        rows,_=audit.read_excel(self.file)
+        def confirm(bid,raw):
+            return audit.check_image(self.file,rows,bid,raw,self.original,expected_row=2)
+        self.assertTrue(confirm("T-2",self.raw)["original_checked"])
+        with self.assertRaises(ValueError):
+            audit.check_image(self.file,rows,"T-2",self.raw,self.original,expected_row=3)
+        for reply in (dict(self.raw,cells=[[{}]]),dict(self.raw,complete=False),
+                      dict(self.raw,rowIndices=[3]),deepcopy(self.raw)):
+            if reply==self.raw:
+                del reply["cells"][0][0]["richText"]["texts"][0]["resourceId"]
+            with self.assertRaises(ValueError):
+                confirm("T-2",reply)
+        self.original.write_bytes(b"wrong")
+        with self.assertRaises(ValueError):
+            confirm("T-2",self.raw)
+
     def test_raw_proof_cannot_be_inferred_from_csv(self):
         for cell in (None,dict(value="URL"),dict(richText=dict(texts=[None])),
                      dict(richText=dict(texts=[dict(type="image",resourceId="id")]))):
@@ -452,6 +744,31 @@ class LogTests(unittest.TestCase):
 
     def write(self):
         self.proof.write_text(json.dumps({self.issue:self.item}),encoding="utf-8")
+
+    def test_battle_link_requires_unique_directory_and_bound_event(self):
+        manifest=self.folder/"manifest.json"
+        manifest.write_text(json.dumps(dict(load(manifest),battle_key="match-a")),encoding="utf-8")
+        self.record.update(battle_key="match-a",directoryMatches=1)
+        self.item["battle"]=dict(key="match-a",tag="sample")
+        self.write()
+        self.assertEqual(logs.checked_links(self.profile,self.proof),{self.issue:self.url})
+        for record,scope in ((dict(battle_key="old"),{}),(dict(directoryMatches=2),{}),
+                             (dict(directoryMatches=True),{}),({},dict(key="other")),({},dict(tag="another"))):
+            with patch.dict(self.record,record),patch.dict(self.item["battle"],scope),self.assertRaises(ValueError):
+                logs.checked_link(self.portal,self.folder,self.issue,self.item)
+
+    def test_battle_event_does_not_cross_sessions_or_match_shorter_id(self):
+        file=self.root/"multiple.log"
+        a,b="start battleId=71","end battleId=71"
+        scope=dict(tag="battleId=71",startLine=a,endLine=b)
+        file.write_text("battleId=710 failure\n"+a+"\nready\n"+b,encoding="utf-8")
+        self.assertFalse(logs.battle_event(file,"failure",dict(tag=scope["tag"])))
+        self.assertFalse(logs.battle_event(file,"failure",scope))
+        self.assertTrue(logs.battle_event(file,"ready",scope))
+        file.write_text(a+"\nready\nready\n"+b,encoding="utf-8")
+        self.assertFalse(logs.battle_event(file,"ready",scope))
+        file.write_text(a+"\nready\n"+b+"\n"+a+"\n"+b,encoding="utf-8")
+        self.assertFalse(logs.battle_event(file,"ready",scope))
 
     def test_record_file_and_exact_id(self):
         for kind,path in (("record","/records/241"),("file","/files/test.log"),("record","/detail?id=241")):
@@ -595,6 +912,18 @@ class LogTests(unittest.TestCase):
             self.assertNotIn(self.portal,proc.stdout+proc.stderr)
             self.assertEqual(proc.returncode,int(value.endswith("2411")),proc.stderr)
             self.assertEqual(json.loads(proc.stdout)["log"],dict(cell="F2",present=bool(value),matched=expected))
+
+    def test_log_write_and_raw_read_have_different_shapes(self):
+        guide=(Path(__file__).resolve().parents[1]/"references/dingtalk.md").read_text(encoding="utf-8")
+        self.assertIn("$value = @{type='richText';texts=@($part)}",guide)
+        self.assertNotIn("@{type='richText';richText=",guide)
+        part=dict(type="link",subType="path",text="查看日志",link=self.url)
+        cell=dict(type="richText",texts=[part])
+        sample=dict(rowIndices=[2],colIndices=["F"],cells=[[cell]])
+        with self.assertRaises(ValueError):
+            audit.raw_log(sample,2)
+        sample["cells"]=[[dict(richText=dict(texts=cell["texts"]))]]
+        self.assertEqual(audit.raw_log(sample,2),("查看日志",self.url))
 
     def test_realistic_rich_link_and_native_image_in_same_export(self):
         # 共用合成的原生单元格图片。进度四档，修复人员普通文本。

@@ -96,6 +96,19 @@ class EvidenceTests(unittest.TestCase):
             shutil.move(self.log/name, self.backup/name)
         return result
 
+    def test_auto_login_rotation_keeps_same_battle_and_hash(self):
+        (self.log/"sample.log").write_bytes(b"battleId=71 ready")
+        logs.evidence(self.project,self.out,"QA-2","capture","battle-a")
+        shutil.move(self.log/"sample.log",self.backup/"sample.log")
+        (self.log/"sample.log").write_bytes(b"next login only")
+        self.assertEqual(logs.evidence(self.project,self.out,"QA-2","check","battle-a")["phase"],
+                         "matched_not_uploaded")
+        with self.assertRaises(ValueError):
+            logs.evidence(self.project,self.out,"QA-2","check","battle-b")
+        (self.backup/"sample.log").write_bytes(b"battleId=72 ready")
+        with self.assertRaises(ValueError):
+            logs.evidence(self.project,self.out,"QA-2","check","battle-a")
+
     def test_capture_only_uploadable_logs(self):
         result = self.capture()
         self.assertEqual((result["count"], result["bytes"]), (2,8))

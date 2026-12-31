@@ -17,8 +17,16 @@
       "node": "old-sheet",
       "complete": true,
       "members": [
-        {"type":"USER","id":"example-user","roleId":"EDITOR"},
-        {"type":"CONVERSATION","id":"example-group","roleId":"EDITOR"}
+        {
+          "type": "USER",
+          "id": "example-user",
+          "roleId": "EDITOR"
+        },
+        {
+          "type": "CONVERSATION",
+          "id": "example-group",
+          "roleId": "EDITOR"
+        }
       ]
     },
     "dropdown": {
@@ -59,8 +67,16 @@
       "node": "new-sheet",
       "complete": true,
       "members": [
-        {"type":"USER","id":"example-user","roleId":"EDITOR"},
-        {"type":"CONVERSATION","id":"example-group","roleId":"EDITOR"}
+        {
+          "type": "USER",
+          "id": "example-user",
+          "roleId": "EDITOR"
+        },
+        {
+          "type": "CONVERSATION",
+          "id": "example-group",
+          "roleId": "EDITOR"
+        }
       ]
     },
     "ownerDropdown": null,
@@ -86,8 +102,19 @@
         {
           "value": "已通过",
           "color": "#CEF2DE"
+        },
+        {
+          "value": "设计如此",
+          "color": "#DDE4ED"
         }
-      ]
+      ],
+      "colorValueMap": {
+        "待处理": "#FFE8B8",
+        "修复中": "#D9EBFF",
+        "待复测": "#E7DCFF",
+        "已通过": "#CEF2DE",
+        "设计如此": "#DDE4ED"
+      }
     }
   },
   "share": {
@@ -113,7 +140,11 @@
           "id": "example-group",
           "roleId": "EDITOR"
         },
-        {"type":"USER","id":"example-user","roleId":"EDITOR"}
+        {
+          "type": "USER",
+          "id": "example-user",
+          "roleId": "EDITOR"
+        }
       ]
     },
     "url": "https://qa.example.invalid/sheets/new-sheet",
@@ -123,5 +154,6 @@
     "messages": [],
     "attempted": false,
     "approvedHost": "qa.example.invalid"
-  }
+  },
+  "includeDesign": true
 }

@@ -12,7 +12,7 @@
 
 ## 新建表与副本
 
-先核实同功能旧表。优先复制，将旧表全部 BUG 原样存入本轮私有重点回归清单，包含已通过、修复中和待复测的项目。先按旧步骤和最新要求逐项验证。仅本轮重新复现和新发现的 BUG 登记到新表，只有本轮的进度随复验更新。
+先核实同功能旧表。优先复制，将旧表全部 BUG 原样存入本轮私有重点回归清单，包含已通过、修复中和待复测的项目。先按旧步骤和最新要求逐项验证。按旧编号分别汇总通过、复现、设计如此、阻塞、未测，五类合计应与旧问题总数一致。仅本轮重新复现和新发现的 BUG 登记到新表，只有本轮的进度随复验更新。
 
 复制命令与参数以当前安装版本的说明为准。先用 `dws schema --compact -f json` 核对当前版本可用的命令，再照实际参数执行，不凭印象拼参数。
 
@@ -53,7 +53,7 @@ dws sheet csv-get --node $node --sheet-id $sid --range A1:I1 --format json
 
 确认 A:E 不变、F 为空、原 F:H 已移到 G:I 后，单独执行 `dws sheet range update --node $node --sheet-id $sid --range F1 --values '[["LOG地址"]]' --format json`。回读表头，调整新列宽度以完整显示脱敏标题。F 不得继承进度下拉。
 
-保留单 BUG 页、首行冻结、原列宽行高、换行、颜色和成员权限。按实际回读填 `source.acl`、`target.acl`，含节点、完整标记和全部成员的类型、ID、角色。核实变更授权后再处理目标群，分享前重读完整 `share.acl`。`dropdown.column` 按源表七、八、九列分别填 F、G、H。新表从 H2 到预设末行核对四档单选、颜色和水平垂直居中。I 为修复人员，沿用原表普通文本。原模板另有人员下拉时才同步到 I，按真实选项和颜色填源、目标 `ownerDropdown`，字段结构同 `dropdown`。无下拉留空。
+保留唯一 BUG 页、首行冻结、原列宽行高、换行、颜色和成员权限。按实际回读填 `source.acl`、`target.acl`，含节点、完整标记和全部成员的类型、ID、角色。核实变更授权后再处理目标群，分享前重读完整 `share.acl`。`dropdown.column` 按源表七、八、九列分别填 F、G、H。新表从 H2 到预设末行按本轮模板核对四档或五档单选、颜色和水平垂直居中。I 为修复人员，沿用原表普通文本。原模板另有人员下拉时才同步到 I，按真实选项和颜色填源、目标 `ownerDropdown`，字段结构同 `dropdown`。无下拉留空。
 
 保存本轮建表回执和真实表格 ID，续测时按 ID 查重，禁止对已登记内容的表再次清空。
 
@@ -67,7 +67,32 @@ dws sheet update --node $node --sheet-id $sid --name BUG --frozen-row-count 1 --
 dws sheet range set-style --node $node --sheet-id $sid --range A1:I1 --font-weight bold --bg-color '#375B89' --font-color '#FFFFFF' --h-align center --v-align middle --format json
 ```
 
-新表只建一个 BUG 页。已有额外页签先核实归属，避免误删。编号沿用前缀和历史最大序号，留空号，勿按行数重新编号。B 是一句话问题，C 放问题截图，D 交代前提和步骤，E 写版本、验证方式和实际结果，F 放已核验的受限日志链接，G 写预期，H 是进度，I 是修复人员。按 [自动分配修复人员](assignment.md) 以当版钉钉分工表为准，必要时补查 Jira。先取 `$owner`，新增时一起写入，分配时只补确实为空的 I 格。截图先检查脱敏，避免将本地路径当作同事可以打开的附件。只在需要时按 `sheet-media-image.md` 添加已获准上传的图片。
+新表只建一个 BUG 页。已有额外页签先核实归属，避免误删。编号沿用前缀和历史最大序号，留空号，勿按行数重新编号。B 是一句话问题，C 放问题截图，D 交代前提和步骤，E 写版本、验证方式和实际结果，F 放已核验的受限日志链接，G 写预期，H 是进度，I 是修复人员。按 [自动分配修复人员](assignment.md) 以当版钉钉分工表为准，必要时补查 Jira。先取 `$owner`，新增时一起写入，分配时只补确实为空的 I 格。截图先检查脱敏，避免将本地路径当作同事可以打开的附件。只在需要时按[问题截图](#问题截图)添加已获准上传的图片。
+
+## 用例页与编号
+
+确认原 Excel 的版本、摘要和授权范围，保留原页的行列、合并、冻结、行高、列宽、公式及格式。旧表有用例页时，复制后先验证页签未变，只清新副本 BUG 页。无用例原件就按原流程只建 BUG 页。不要新增统计列或把 BUG 表格式套用到用例页。
+
+有用例时在私有回执补 `target.caseSheet` 和 `caseTemplate`。源 BUG 表已有用例页另填 `source.caseSheet`。示例表头须换成本次原件从第一列开始的实际表头，`editable` 仅列出允许回填的数据列，默认空。编号列、公式和统计行不可改。
+
+```json
+{
+  "path": "./private/cases.xlsx",
+  "sha256": "替换为已确认原件的 SHA-256",
+  "sourceSheet": "原用例",
+  "targetSheet": "测试用例",
+  "headers": ["用例编号","功能","步骤","预期","结果"],
+  "idHeader": "用例编号",
+  "editable": ["结果"]
+}
+```
+
+```powershell
+& $py -B -X utf8 $check cases --receipt $receipt --xlsx $export
+if ($LASTEXITCODE) { throw '重新核对用例原件及表头' }
+```
+
+返回 `rows` 是本轮编号到实际行号的映射。每次回填先查唯一编号和所在行，再核原件哈希、其他列与统计公式。原件修订后重新定位，不能按编号推算行号。`audit_sheet.py` 导出复核另加 `--case-sheet 测试用例`，只在确认有此页时添加。
 
 ## 问题截图
 
@@ -76,23 +101,26 @@ C 列允许留空或插入单元格图片。不要填路径、链接、占位文
 ```powershell
 # $row 来自刚刚按唯一编号定位的行。导出和单格回读必须属于同一张表。
 $audit = "$skill/scripts/audit_sheet.py"
-$cell = "C$($row):C$row"
+$originalRow = [int]$row
+$cell = "C$($originalRow):C$originalRow"
 dws sheet range read --node $node --sheet-id $sid --range $cell --value-render-option raw_value --format json | Set-Content -Encoding utf8 ./before.json
 if ($LASTEXITCODE) { throw '先核实截图格' }
 dws sheet export --node $node --output ./current.xlsx
 if ($LASTEXITCODE) { throw '先核实导出' }
-$state = & $py -B -X utf8 $audit --xlsx ./current.xlsx --image-id $id --image-raw ./before.json | ConvertFrom-Json
+$state = & $py -B -X utf8 $audit --xlsx ./current.xlsx --image-id $id --image-row $originalRow --image-raw ./before.json | ConvertFrom-Json
 if ($LASTEXITCODE -or $null -eq $state.image.present) { throw '先核对原行' }
 ```
 
-只在已有上传授权、`present=false`、再次核实编号和空格后补图。按原图比例适配现有行高和列宽，下面以 208 像素列宽内的 192 × 102 图片为例。已存在原图就保留，不能重传。上传回执不明确时先回读。
+先按[文字回读与补图顺序](#先回读文字再补截图)核实文字。只在已有上传授权、`present=false`、再次核实编号和空格后补图。按原图比例适配现有行高和列宽，下面以 208 像素列宽内的 192 × 102 图片为例。已存在原图就保留，不能重传。上传回执不明确时先回读。
 
 ```powershell
 if ($state.image.present -ne $false -or $state.image.cell -ne "C$row") { throw '禁止覆盖' }
 dws sheet write-image --node $node --sheet-id $sid --range $cell --file $original --width 192 --height 102 --format json
 ```
 
-重新定位同一编号，单格回读和导出分别存为 `after.json`、`after.xlsx`。在 `cells[0][0].richText.texts` 核对 `type=image`、`resourceId` 及尺寸。执行 `& $py -B -X utf8 $audit --xlsx ./after.xlsx --image-id $id --image-raw ./after.json --original $original`，比对导出图片和原图字节。仅更新 E、F、H 或 I 时改用 `--image-before ./before.json` 替代 `--original $original`，核实图片和尺寸未变，并核对其余字段。
+写图成功或超时都先核对同一表格、同一页签和原上传行。用原请求时的 `$originalRow` 保留初始行号，再查 A 列唯一编号和原位置的 C 格。发生插行或排序时，同时查新行及原位置，保留现场，不能改用新行号重发。原位置空、资源信息缺失、导出滞后或图片不一致时只复查。禁止根据 CSV 空白重发。
+
+重新定位同一编号，单格回读和导出分别存为 `after.json`、`after.xlsx`。在 `cells[0][0].richText.texts` 核对 `type=image`、`resourceId` 及尺寸。执行 `& $py -B -X utf8 $audit --xlsx ./after.xlsx --image-id $id --image-row $originalRow --image-raw ./after.json --original $original`，比对导出图片和原图字节。仅更新 E、F、H 或 I 时改用 `--image-before ./before.json` 替代 `--original $original`，核实图片和尺寸未变，并核对其余字段。
 
 原生图片导出可能是带 `vm` 的 `#VALUE!`。工具按元数据、富值、内部关系和媒体文件逐层核实，只有链路有效才将该错误值识别为图片。普通错误、缺失文件、外链、未知富文本或无法核实的空格要人工复查。
 
@@ -123,10 +151,23 @@ dws sheet range update --node $node --sheet-id $sid --range "$col$row" --values 
 dws sheet csv-get --node $node --sheet-id $sid --range "A$($row):I$row" --format json
 ```
 
-新表或新增行缺下拉、样式时，`$first`、`$last` 限定本次范围。已有下拉先用 `get-dropdown` 核对并保留同类颜色。钉钉纵向居中用 `middle`，导出 Excel 后对应 `center`。尤其要核查写回绿色「已通过」后的对齐。
+旧四档为待处理、修复中、待复测、已通过。新模板 `includeDesign=true` 时第五项为「设计如此」`#DDE4ED`。读取同页已核实的上一行和目标 H 格的 `get-dropdown`，逐项对照单选、顺序与 `options.colorValueMap`。分别在回执 `dropdown.options` 放按序的 `value/color` 对，把该格真实颜色映射原样保存在 `dropdown.colorValueMap`。禁止根据预设颜色推断回读成功。兼容旧四档时明确使用 `includeDesign=false`，不降低已有五档模板。
+
+新增行可能只继承旧四项，不能只写进度文字。先取同页已核实的五档单选格和新行 H 格的原始回执。保留原来五项的顺序和各自实读颜色，包括「设计如此」。只有无模板或从四档首次扩为五档时，才用默认第五色。若新行缺项，只对该行修补并重新读取。新表或新增行缺下拉、样式时，`$first`、`$last` 限定本次范围。已有下拉先用 `get-dropdown` 核对并保留同类颜色。钉钉纵向居中用 `middle`，导出 Excel 后对应 `center`。尤其要核查写回绿色「已通过」后的对齐。
 
 ```powershell
-$states = '[{"value":"待处理","color":"#FFE8B8"},{"value":"修复中","color":"#D9EBFF"},{"value":"待复测","color":"#E7DCFF"},{"value":"已通过","color":"#CEF2DE"}]'
+# $verifiedOptions 来自本轮已核实的表格回读。四档升级时先保留原四色并仅追加第五项。
+if ($verifiedOptions) {
+    if (($verifiedOptions.value -join '|') -cne '待处理|修复中|待复测|已通过|设计如此' -or
+        @($verifiedOptions | Where-Object { $_.color -notmatch '^#[0-9A-Fa-f]{6}$' }).Count) {
+        throw '需核实项目顺序和五档实读色值'
+    }
+    $states = ConvertTo-Json -InputObject @($verifiedOptions) -Depth 5 -Compress
+} elseif ($noTemplate -eq $true) {
+    $states = '[{"value":"待处理","color":"#FFE8B8"},{"value":"修复中","color":"#D9EBFF"},{"value":"待复测","color":"#E7DCFF"},{"value":"已通过","color":"#CEF2DE"},{"value":"设计如此","color":"#DDE4ED"}]'
+} else {
+    throw '先核对本轮五档进度和真实色值'
+}
 $range = "H$($first):H$last"
 dws sheet set-dropdown --node $node --sheet-id $sid --range $range --options $states --format json
 dws sheet range set-style --node $node --sheet-id $sid --range "B$($first):G$last" --word-wrap autoWrap --v-align middle --format json
@@ -134,7 +175,38 @@ dws sheet range set-style --node $node --sheet-id $sid --range "H$($first):I$las
 dws sheet get-dropdown --node $node --sheet-id $sid --range $range --format json
 ```
 
+`bug_delivery.py progress --receipt <新增行核对.json>` 只读核对有五档参照行的新记录。提供 `id`、`sheetId`、`bug`、`row`、`reference` 和 `current`。两份回执分别填同一表格及页签 ID、各自行号和 `dropdown`，当前行另填问题编号 `bug`。两格分别回读，`column=H`，`first` 和 `last` 均为对应行号，`multi=false`，`options` 和 `colorValueMap` 按该格实读值整理。参考行须在当前行上方。行号变化、错页、继承四档、颜色和顺序不一致均不通过。首条记录直接按已核实的模板检查。
+
 无模板新建时也将 C 列宽设为 208 像素。每次续测只更新确认过的单格，保留 C 原图及 F 的显示名、链接目标。禁止整行回填。
+
+## 先回读文字再补截图
+
+下文以五档模板为例。`$delivery` 与 `$check` 都指向 `scripts/bug_delivery.py`。将命令中的路径换成本次私有目录。
+
+文字追加和补图分两步串行执行。先写文字，再回读并核实，最后才单独补 C。两个步骤分开保存回执，禁止并发发起。
+
+1. 新增用 `append` 写一行，预留 C、F 为空。续写老问题只动同一编号 E 格。按编号重新定位，完整回读 A:I、C 和 F 的 `raw_value`，核对原有证据。只有这一步将 C 与写文字前的原格比较。
+2. 文字已确认后，以**刚读回的行**为补图前基准。先核 H 的五档单选和颜色，必要时按下文单独补齐再重新取基准。C 已有原图就保留。确实为空且已有授权才单独写 C 一次。按原行和唯一编号再读，检查新增图片资源及尺寸、其余八格、日志真实目标和进度色。此时 C 应有图，即使 CSV 仍为空也以原始回执及原图导出核验为准。
+3. 写入超时或编号、位置发生变化，先核查原位置和当前行，不盲目重发。后续修改进度、日志、修复人员时，以补图后的行作为新的写前记录。
+
+```powershell
+$delivery = "$skill/scripts/bug_delivery.py"
+# 仅核验本地回执。先通过文字检查，原图存在时停在这里。
+$result = & $py -B -X utf8 $delivery content --receipt "$run/content.json" | ConvertFrom-Json
+if ($LASTEXITCODE -or -not $result.verified -or $result.image_empty -ne $true) { throw '保留原格，先核实文字和图片' }
+# 实际补图并重新读取后再单独运行
+& $py -B -X utf8 $delivery image --receipt "$run/image.json"
+```
+
+- `content.json` 提供 `id、sheetId、row、bug、ranges、writtenAt、expected、before、after`。`ranges` 为 `["append"]` 或单格如 `["E7"]`，`expected` 是预期九格。前后快照各含 `id、sheetId、row、at、unique、values、image、log`。`values` 是九个字符串，`unique` 据编号列核实，`image、log` 为当次 C、F 单格原始回执。新增前取预计空行。补图前的 `after` 另留 H 单格 `dropdown`。
+- `image.json` 保留已核对的文字记录，增加 `imageWrite`，内含 `range`（如 `C7`）、`writtenAt` 及独立 `after` 快照。H 单格前后均按实际行填 `first=last=row`、`multi=false`、`options` 和 `colorValueMap`。各次写入、回读按实际先后记带时区的时间，保留足够精度。两步检查都只读本地回执，原图字节仍按上文 `audit_sheet.py --original` 另核。
+
+## 复测单格回读
+
+1. 按本轮节点、页签 ID 和唯一编号定位。写前读取 A:I、C 与 F 单格 `raw_value`、H 格单选及颜色。先单写 E，复读无误再单写 H，未变化的格跳过。即使中间填空对象也禁止一次写 E:H。写入超时先回读编号、已写内容和图链，不要重复追加。
+2. 每次写后确认 C 的 `resourceId`、宽高，F 的显示名和真实链接，H 的选项、色值与单选，以及其他未改列。图链缺失先停写，仅按该编号已核实的原始凭据恢复并再读。只读接口暂报页签不存在时，先列出同文件页签，原 ID 唯一存在才分段再读一次。ID 改变、同名歧义或持续失败立即保留现场。
+3. `bug_delivery.py retest --receipt <本地复测回执.json>` 仅核验。提供 `id`、`sheetId`、`bug`、`row`、`includeDesign`、`changes`（如 `{"E":"复测记录","H":"已通过"}`）、`ranges`（如 `["E7","H7"]`）和 `before`、`after`。后两者各含同一 `id/sheetId/row`、`values` 九格、`image` 和 `log` 的独立原始回执，以及实际读回的 `dropdown`。可先核每个单格，再核整次结果。新增行同样检查五档继承。
+4. 重复轮询同一状态不重复派测。按节点、页签、编号及进入「待复测」的变更去重。离开再进入才算新一次，服务端独立提交仍按构建排查。
 
 ## 回归判定
 
@@ -144,6 +216,7 @@ dws sheet get-dropdown --node $node --sheet-id $sid --range $range --format json
 |负责人正在修复|保留修复中。不要根据提交标题猜状态。|
 |已有修复，等待新版、环境或完整验收|待复测。只有缺条件且无修复依据时保留原值。|
 |目标版本按原标准通过|已通过。写清真实联机、Unity 模拟或纯逻辑验证的边界。|
+|需求方确认符合设计|设计如此。保留确认依据和适用范围，单独统计。|
 |新提交影响已通过问题|加入回归候选。确实回归后才重新打开。|
 
 示例实际表现可写「【联机 · 构建 #N】A 邀请 B 的分身。B 上线空闲，A 看到了气泡，分身仍在队。B 接受后原队伍换成本人，气泡消失。」没有真人配合时，明确写已验证到哪一步。
@@ -160,13 +233,13 @@ dws sheet get-dropdown --node $node --sheet-id $sid --range $range --format json
 
 回执不明时先查群消息和授权状态，不盲目重发。链接错群或错表时不发送，先停下并说明。
 
-分享空表前先回读四项。类型是原生在线电子表格，名称与本轮一致，全表无残留旧数据，格式保留单页、八列、下拉和居中。
+分享空表前先回读四项。类型是原生在线电子表格，名称与本轮一致，全表无残留旧数据，保留唯一 BUG 页的九列、下拉与居中，以及经确认的用例页。
 
 分享与授权用到的命令和参数以当前安装版本的说明为准，同样先查可用命令再执行，不凭印象拼参数，也不假设某个开关一定存在。
 
 ## 本机核验
 
-按 [回执示例](../assets/delivery.example.json) 在私有目录填写分步真实回执，协作平台的可信域名由组织确认，勿从待发链接推定。示例仅供离线测试。使用 `python -B scripts/bug_delivery.py 阶段 --receipt 本轮回执.json`。复制模式追加 `--source 旧表.xlsx --archive 重点回归.json`。每次回读包含节点、导出来源、完整范围、格式和单选下拉。脚本不发消息、不改在线数据。
+按 [回执示例](../assets/delivery.example.json) 在私有目录填写分步真实回执，按组织确认的可信域名填写 `share.approvedHost`，勿从待发链接推定。示例仅供离线测试。使用 `python -B scripts/bug_delivery.py 阶段 --receipt 本轮回执.json`。复制模式追加 `--source 旧表.xlsx --archive 重点回归.json`。每次回读包含节点、导出来源、完整范围、格式和单选下拉。脚本不发消息、不改在线数据。
 
 - 按 `plan` 检查是否新建或复制。复制前用 `archive` 生成独立清单，禁止覆盖。执行 `before-clear --xlsx 副本.xlsx` 核对两个节点及完整导出，成功后才允许清副本内容。跳过复用表的清空步骤。
 - `check --xlsx 新表.xlsx` 先验证空表和保留的格式。在用户明确授权时核验唯一群、同群旧表权限、实际角色和已发消息，用同一方式检查 `share`，发后用 `sent` 复核唯一消息 ID、群、链接和表格 ID。不得把本地回执当作线上查询。
@@ -182,7 +255,7 @@ dws sheet csv-get --node $node --sheet-id $sid --range "A1:I$last" --format json
 & $py -B -X utf8 "$skill/scripts/audit_sheet.py" --xlsx ./bugs.xlsx --reply ./reply.json --owner $owner
 ```
 
-旧七、八列分别只读 A:G、A:H，进度在 F、G。版本分工表仍读 A:G。新表检查单页、九列、C 列图片、F 列链接、必填字段、重复编号、H 列进度及四档下拉、水平垂直居中和两份数据的一致性。单独导出或 CSV 不能核实后台归属，`logs_pending` 是仍须联查的编号。输出 candidates 是待复测与指定修复人员、指定编号的并集。若有问题，先查并发修改、分页、导出延迟和原始格式。脚本只读，无自动修表动作。
+旧七、八列分别只读 A:G、A:H，进度在 F、G。版本分工表仍读 A:G。新表检查唯一 BUG 页、九列、C 列图片、F 列链接、必填字段、重复编号、H 列进度及本轮单选项、水平垂直居中和两份数据的一致性。单独导出或 CSV 不能核实后台归属，`logs_pending` 是仍须联查的编号。输出 candidates 是待复测与指定修复人员、指定编号的并集。若有问题，先查并发修改、分页、导出延迟和原始格式。脚本只读，无自动修表动作。
 
 ## 给原 BUG 补日志
 
@@ -202,7 +275,7 @@ if ($LASTEXITCODE -or $checkLog.log.cell -cne "F$row" -or $checkLog.log.present 
 ```powershell
 $record = (Get-Content -Raw $logProof | ConvertFrom-Json -AsHashtable)[$id].record
 $part = @{type='link';subType='path';text=$label;link=$record.url}
-$value = @{type='richText';richText=@{texts=@($part)}}
+$value = @{type='richText';texts=@($part)}
 $body = ConvertTo-Json -InputObject @(,@($value)) -Depth 8 -Compress
 dws sheet range update --node $node --sheet-id $sid --range "F$row" --values $body --format json
 ```
