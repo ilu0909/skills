@@ -29,6 +29,25 @@ def stamp():
     return dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+class SvnAuthenticationError(ValueError):
+    # 只留原因和错误码，不记录含仓库地址、用户名的诊断原文。
+    def __init__(self, codes):
+        self.codes = codes
+        super().__init__("SVN 身份验证失败，停止自动重试，保留工作副本和待复测状态 "+" ".join(codes))
+
+
+def check_svn_auth(raw):
+    if not raw:
+        return
+    message = raw if isinstance(raw,str) else raw.decode("utf-8","replace")
+    codes = list(dict.fromkeys(re.findall(r"\bE\d{6}\b",message)))
+    # E170013 也可能仅表示连接失败，不能单凭外层错误判定账号失效。
+    pattern = r"\bauthentication\s+failed\b|身份验证失败|身份认证失败|认证失败|身份验证未通过"
+    if ("E215004" in codes or re.search(pattern,message,re.I)
+            or isinstance(raw,bytes) and re.search(pattern,raw.decode("gbk","replace"),re.I)):
+        raise SvnAuthenticationError(codes) from None
+
+
 def run(*args, cwd=None, timeout=35, objects=None):
     env = {k:v for k,v in os.environ.items() if not k.startswith("UNITY_QA_")}
     for name in ("GIT_DIR","GIT_COMMON_DIR","GIT_WORK_TREE","GIT_INDEX_FILE","GIT_OBJECT_DIRECTORY",
@@ -38,9 +57,15 @@ def run(*args, cwd=None, timeout=35, objects=None):
                GIT_NO_REPLACE_OBJECTS="1")
     if objects:
         env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(objects)
-    output = subprocess.check_output(args, cwd=cwd, stdin=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, timeout=timeout,
-                                     env=env).decode("utf-8-sig")
+    is_svn = args[0]=="svn"
+    try:
+        output = subprocess.check_output(args, cwd=cwd, stdin=subprocess.DEVNULL,
+                                         stderr=subprocess.PIPE if is_svn else subprocess.DEVNULL,
+                                         timeout=timeout,env=env).decode("utf-8-sig")
+    except (subprocess.CalledProcessError,subprocess.TimeoutExpired) as exc:
+        if is_svn:
+            check_svn_auth(exc.stderr)
+        raise
     # Git 原始路径末尾可能有空格，无标题提交的最后一个字段也要保留。
     return output.rstrip("\r\n") if args[0]=="git" else output.strip()
 
@@ -580,6 +605,10 @@ def main():
             if not st.get("unavailable"):
                 (folder/"build-last-ok").write_text(st["poll"], encoding="utf8")
             errors = 0
+        except SvnAuthenticationError as e:
+            st = load(state)
+            save("svn-auth-failed", codes=e.codes, retry=False)
+            raise
         except Exception as e:
             errors += 1
             st = load(state)

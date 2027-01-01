@@ -10,8 +10,8 @@ from zipfile import ZipFile
 
 from audit_sheet import (HEADER, IMAGE_HEADER, LEGACY_HEADER, PROGRESS, bug_cells, cell_images, cells,
                          header, image_value, log_cell, progress_values, verify_tabs, WITH_DESIGN, DESIGN_COLOR,
-                         raw_image, raw_log)
-from feature_cases import instant
+                         log_label, raw_cell, raw_image, raw_log)
+from feature_cases import instant, retest_blocked
 from log_evidence import checked_links
 from watch_build import load, require
 
@@ -181,6 +181,81 @@ def verify_cases(data, sh):
     return result
 
 
+def verify_scope(data, *, supplement=False):
+    # 多服共表先查整页。服号和版本来自本轮已核实的部署关系，不能从行号或相邻记录推断。
+    scope=data["scope"]
+    n,bug=data["row"],data["bug"]
+    rows=scope["rows"]
+    require(text(bug) and type(n) is int and n>=2 and scope["complete"] is True
+            and all(text(data[k]) and scope[k]==data[k] for k in ("id","sheetId"))
+            and isinstance(rows,list) and type(scope["last"]) is int and len(rows)+1==scope["last"]
+            and 2<=n<=len(rows)+2,"需同一 BUG 页从第二行到实际末行的完整回读")
+    deployments=scope["deployments"]
+    zone=scope["zone"]
+    require(isinstance(deployments,dict) and text(zone) and zone in deployments and
+            all(text(k) and isinstance(v,list) and v and all(text(ver) for ver in v)
+                for k,v in deployments.items()) and scope["version"] in deployments[zone],
+            "缺少本轮服标记、当前版本或各服已核实的部署关系")
+    def contains(label,value):
+        return re.search(r"(?<![a-zA-Z0-9])"+re.escape(label)+r"(?![a-zA-Z0-9])",value) is not None
+    def belongs(steps,actual,current=False,source=zone,version=scope["version"]):
+        servers={s for s in deployments if contains(s,steps+" "+actual)}
+        versions={s for s,labels in deployments.items() if any(contains(v,steps+" "+actual) for v in labels)}
+        require(text(steps) and text(actual) and servers==versions=={source}
+                and (not current or contains(version,actual)),
+                "当前行服标记或版本归属不明、跨服或与本次部署不符，保留原行")
+    def normalize(value):
+        return re.sub(r"\s+","",value).casefold()
+    def symptom(value):
+        for label in sorted([k for s,v in deployments.items() for k in [s,*v]],key=len,reverse=True):
+            value=re.sub(r"(?<![a-zA-Z0-9])"+re.escape(label)+r"(?![a-zA-Z0-9])","",value)
+        return normalize(value).strip("[]【】·：:- ")
+    def row(values):
+        return isinstance(values,list) and len(values)==len(HEADER) and all(isinstance(v,str) for v in values)
+    append=data.get("ranges")==["append"]
+    selected=data["expected"] if append else data["before"]["values"]
+    require(row(selected) and selected[0]==bug and text(selected[1]),"需提供对应编号的九格记录")
+    if supplement:
+        item=data["supplement"]
+        origin=item["originZone"]
+        require(not append and origin!=zone and item["originVersion"] in deployments.get(origin,[])
+                and all(item[k] is True for k in ("sameSteps","sameSymptom","reproduced"))
+                and text(item["proof"]) and text(item["text"]) and item["text"] not in selected[4]
+                and not re.search(r"https?://",item["text"],re.I),"需核实原服同一问题及本服独立复现，不能重复补写")
+        belongs(selected[3],selected[4],source=origin,version=item["originVersion"])
+        require(contains(item["originVersion"],selected[3]+" "+selected[4]),"缺少原服版本证据")
+        require(contains(zone,item["text"]),"补充段须标明本服和当前版本")
+        belongs(item["steps"],item["text"],True)
+    else:
+        belongs(selected[3],selected[4],append)
+    matches=[]
+    seen=set()
+    for i,values in enumerate(rows,2):
+        require(row(values),"全表编号、问题及表现须逐行完整读取")
+        if not any(values):
+            continue
+        key=normalize(values[0])
+        require(key and key not in seen and text(values[1]) and text(values[4]),"编号重复或问题、实际表现不完整")
+        seen.add(key)
+        if not append and i==n:
+            require(values==selected,"行号已变化或记录已被修改，请按唯一编号重查")
+            continue
+        if (any(normalize(values[j])==normalize(selected[j]) for j in (0,1,4))
+                or (symptom(selected[4]) and symptom(values[4])==symptom(selected[4]))):
+            matches.append(i)
+    if append:
+        require(n==len(rows)+2,"追加位置变化，先重新读取全表")
+        require(not matches,"全表命中相同编号、问题或表现，先复核行 "+",".join(map(str,matches)))
+    else:
+        require(n<len(rows)+2 and rows[n-2]==selected,"未找到当前服对应的原行")
+        if "after" in data:
+            final=data["after"]["values"]
+            require(row(final) and final[0]==bug,"写后核对同一编号")
+            if not supplement:
+                belongs(final[3],final[4],final[4]!=selected[4])
+    return dict(verified=True,bug=bug,row=n,related=matches)
+
+
 def verified_row(data):
     # 对照两次独立回读。只有单格写入能避免空对象破坏原生图片或富文本链接。
     before,after=data["before"],data["after"]
@@ -237,6 +312,48 @@ def verify_content(data, with_image):
     return dict(bug=bug,row=n,verified=True,image_present=True)
 
 
+def verify_supplement(data, links):
+    # 跨服同一现象只补本轮版本的实测。原截图、原文、已有日志和进度均保留。
+    verify_scope(data,supplement=True)
+    n,a,b=verified_row(data)
+    item=data["supplement"]
+    before,after=data["before"],data["after"]
+    url=links.get(data["bug"])
+    original=raw_log(before["log"],n)
+    require(text(url) and original==raw_log(after["log"],n) and original[0]==a[5]
+            and url!=original[1] and data["ranges"]==["E"+str(n)] and a[:4]+a[5:]==b[:4]+b[5:],
+            "只补 E，保留原图、原日志、进度和其他字段，另核本次实测日志")
+    require(dropdown(before,n,"H",single=True)==dropdown(after,n,"H",single=True),
+            "原行进度选项或颜色变化")
+    def parts(snap):
+        cell=raw_cell(snap["actual"],n,"E")
+        require(cell and not cell.get("hyperlink"),"请回读实际表现原文和原有链接")
+        values=cell.get("richText",{}).get("texts") or [dict(type="text",text=cell.get("value"))]
+        require(isinstance(values,list) and all(isinstance(p,dict) and p.get("type") in ("text","link")
+                and isinstance(p.get("text"),str) for p in values)
+                and "".join(p["text"] for p in values)==snap["values"][4],"实际表现与原始回读不一致")
+        return values
+    first,current=parts(before),parts(after)
+    addition="\n"+item["text"]
+    if original[1]:
+        # F 已有原服日志时，新版本段末的短标题指向新日志，不能替换 F。
+        last=current[-1]
+        require(last.get("type")=="link" and last.get("subType","path")=="path"
+                and log_label(last["text"]) and last.get("link")==url and "logFill" not in data,
+                "新版本需保留核过的独立日志链接")
+        addition+=" "
+        current=current[:-1]
+    else:
+        fill=data["logFill"]
+        verify_log_fill(dict(data,before=after,after=fill["after"],ranges=fill["ranges"]),links)
+        require(parts(fill["after"])==current,"单独补 F 后实际表现变化")
+    # 普通文本可被合并为一段。原有富文本与其中每个链接须原样保留。
+    require(current==first+[dict(type="text",text=addition)] or
+            first==[dict(type="text",text=a[4])] and current==[dict(type="text",text=a[4]+addition)],
+            "仅允许在原有记录后分版本补充实测")
+    return dict(bug=data["bug"],row=n,verified=True)
+
+
 def verify_log_fill(data, links):
     # LOG地址单独补写。CSV 的显示标题不代表真实链接，空白截图格也可能含原图。
     n,a,b=verified_row(data)
@@ -254,6 +371,8 @@ def verify_log_fill(data, links):
 
 
 def verify_retest(data):
+    require(not retest_blocked(data),
+            "回放或工程阻塞时保留原 BUG 及待复测状态")
     n,a,b=verified_row(data)
     before,after=data["before"],data["after"]
     require(raw_log(before["log"],n)==raw_log(after["log"],n) and raw_log(after["log"],n)[0]==a[5]==b[5],
@@ -319,12 +438,12 @@ def verify_progress(data):
     # 新行可能只继承四项。与同页实读的五档单选逐项比，不预设原四色。
     reference,current=data["reference"],data["current"]
     n=data["row"]
-    require(type(n) is int and n>=3 and text(data.get("id")) and text(data.get("sheetId"))
+    require(type(n) is int and n>=2 and text(data.get("id")) and text(data.get("sheetId"))
             and text(data.get("bug")),"缺少新增行定位")
     for snap in (reference,current):
         require(snap["id"]==data["id"] and snap["sheetId"]==data["sheetId"]
                 and snap["dropdown"].get("colorValueMap"),"须同页回读两格及颜色映射")
-    require(type(reference["row"]) is int and 2<=reference["row"]<n and current["row"]==n
+    require(type(reference["row"]) is int and 2<=reference["row"]!=n and current["row"]==n
             and current["bug"]==data["bug"],"参考行、当前行或问题编号不符")
     previous=dropdown(reference,reference["row"],"H",single=True)
     new=dropdown(current,n,"H",single=True)
@@ -490,6 +609,7 @@ def review(snapshot, outcomes):
         if label=="设计如此":
             require(text(row.get("reason")), "缺少需求确认依据 "+key)
         if label in ("通过","复现","设计如此"):
+            require(not retest_blocked(row),"回放或工程阻塞不能作为本轮实测结论 "+key)
             require(text(row.get("version")) and text(row.get("evidence")), "缺少本轮版本或证据 "+key)
         if label=="阻塞":
             require(text(row.get("reason")), "缺少阻塞原因 "+key)
@@ -498,6 +618,19 @@ def review(snapshot, outcomes):
 
 
 def check(data, stage, file=None, source=None, archive=None, outcomes=None, links=None):
+    if stage=="scope":
+        return verify_scope(data)
+    if stage=="supplement":
+        require(links,"需要核实过的本服日志")
+        return verify_supplement(data,links)
+    if stage in ("content","image","log","retest","progress") and ("scope" in data or data.get("multiServer")):
+        require("scope" in data,"多服共表须先核实整页编号和服归属")
+        verify_scope(data)
+        if stage=="progress":
+            n,a,b=verified_row(data)
+            require(a==b and raw_log(data["before"]["log"],n)==raw_log(data["after"]["log"],n)
+                    and data["after"]["dropdown"]==data["current"]["dropdown"],
+                    "补进度后九格、原图或日志变化，或未回读当前下拉")
     if stage in ("content","image"):
         return verify_content(data,stage=="image")
     if stage=="log":
@@ -554,18 +687,19 @@ def check(data, stage, file=None, source=None, archive=None, outcomes=None, link
 
 def main():
     p = argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
-    p.add_argument("stage",choices=("plan","archive","before-clear","before-insert","check","share","sent","review","cases","retest","progress","log","content","image"))
+    p.add_argument("stage",choices=("plan","archive","before-clear","before-insert","check","share","sent","review","cases","scope","supplement","retest","progress","log","content","image"))
     p.add_argument("--receipt",type=Path,required=True,help="按钉钉操作页整理的本轮私有回读")
     p.add_argument("--source",type=Path,help="已核实旧表的 XLSX 导出")
     p.add_argument("--archive",type=Path,help="本机重点回归清单 JSON")
     p.add_argument("--xlsx",type=Path,help="当前目标表的独立 XLSX 导出")
     p.add_argument("--outcomes",type=Path,help="按旧编号填写的本轮回归结果 JSON")
-    p.add_argument("--profile",type=Path,help="仅 log 使用本轮私有日志配置")
-    p.add_argument("--proof",type=Path,help="仅 log 使用逐问题日志凭据")
+    p.add_argument("--profile",type=Path,help="log、supplement 使用本轮私有日志配置")
+    p.add_argument("--proof",type=Path,help="log、supplement 使用逐问题日志凭据")
     a = p.parse_args()
-    require((a.profile and a.proof) if a.stage=="log" else not (a.profile or a.proof),
-            "仅 log 必须同时指定 --profile 和 --proof")
-    links=checked_links(a.profile,a.proof) if a.stage=="log" else None
+    with_logs=a.stage in ("log","supplement")
+    require((a.profile and a.proof) if with_logs else not (a.profile or a.proof),
+            "log 和 supplement 必须同时指定 --profile 和 --proof，其他步骤不使用")
+    links=checked_links(a.profile,a.proof) if with_logs else None
     print(json.dumps(check(load(a.receipt),a.stage,a.xlsx,a.source,a.archive,a.outcomes,links),ensure_ascii=False))
 
 

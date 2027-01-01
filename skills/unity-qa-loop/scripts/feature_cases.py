@@ -713,13 +713,331 @@ def waiting_result(rule, data):
     return waiting_layers(sample)
 
 
+def appearance_team_result(rule, data):
+    # 原队返回和重新建队分开取证。重邀只是定位刷新时机，不能替代重邀前的席位。
+    fields=[k for k in ("avatar","gender") if k in rule]
+    same=rule["path"]=="return"
+    require(all(data.get(k) is True for k in ("authorized","testDeployment","controlled"))
+            and data.get("renameRequested") is False,"需受控测试角色，改名请单列")
+    before=data["before"]
+    last=None
+    shots=set()
+    result={}
+    def sample(row):
+        nonlocal last
+        at=instant(row["at"])
+        require((last is None or last<at) and all(row[k]==rule[k] for k in ("zone","role_key","partner","version"))
+                and text(row["proof"]) and row["proof"] not in shots,"请依次核实同版、同服、同一角色和成员的独立回执")
+        last=at
+        shots.add(row["proof"])
+    def seat(row):
+        seats=lineup(row)
+        pick=[m for m in seats.values() if m["member_key"]==rule["partner"]]
+        require(text(row["team_key"]) and row["mode"]==rule["mode"] and len(pick)==1
+                and pick[0]["virtual"] and pick[0]["kind"]=="exclusive","未确认当前队伍和专属席位")
+        return pick[0]
+    def compare(row,target,key):
+        views=dict(profile=row["profile"],listing=row["listing"],seat=seat(row))
+        for name,values in views.items():
+            require(all(text(values.get(k)) for k in fields),"资料、列表或席位字段不完整")
+            result[key+"_"+name]=all(values[k]==target[k] for k in fields)
+            for k in fields:
+                result[key+"_"+name+"_"+k]=values[k]==target[k]
+    sample(before)
+    original=before["profile"]
+    require(all(text(original.get(k)) and before["listing"][k]==original[k]!=rule[k] for k in fields),
+            "修改前先核实资料和列表，仅验收确实改动的字段")
+    room=before["team_key"]
+    if same:
+        first=seat(before)
+        require(all(first[k]==original[k] for k in fields),"原队修改前的资料不一致")
+    else:
+        require(room is None and before["members"]==[],"新队对照需先确认未组队")
+    for phase,target in (("edit",rule),("restore",original)):
+        step=data[phase]
+        save,observed=step["save"],step["observed"]
+        sample(save)
+        require(type(save["code"]) is int and save["code"]==0 and all(save["values"][k]==target[k] for k in fields),
+                "需核对本次实际提交值和保存成功回码，保存失败另测")
+        sample(observed)
+        if save["team_key"] is not None:
+            require(room and save["team_key"]==room==observed["team_key"] and save["away"] is True
+                    and observed["action"]=="return","需暂离后直接返回原队的记录")
+        else:
+            require(not same and save["away"] is False and observed["action"]=="create"
+                    and observed["team_key"]!=room,"需保存后新建队伍，不能复用旧队或重邀结果")
+            room=observed["team_key"]
+        compare(observed,target,phase)
+        if "reinvite" in step:
+            again=step["reinvite"]
+            sample(again)
+            require(again["team_key"]==room and again["action"]=="reinvite" and again["removed"] is True,
+                    "移出重邀须在同一队伍复核")
+            compare(again,target,phase+"_reinvite")
+    return result
+
+
+def combo_skill_result(rule, data):
+    # 从本次实际开放的玩法模板取技能。双方可由同端同场记录核对，战斗栏只看本人。
+    owner,partner=rule["role_key"],rule["partner"]
+    runtime=data["runtime"]
+    require(runtime["version"]==rule["version"] and runtime["zone"]==rule["zone"]
+            and runtime["mode"]==rule["mode"] and text(runtime["proof"]),"先核实当前服、玩法和实机模板")
+    templates={}
+    for row in runtime["comboTemplates"]:
+        if row["mode"]!=rule["mode"]:
+            continue
+        require(type(row["open"]) is bool,"开放状态不明")
+        if not row["open"]:
+            continue
+        ids=row["comboSkillsTid"]
+        require(text(row["tid"]) and row["tid"] not in templates and isinstance(ids,list)
+                and ids and all(type(n) is int and n>0 for n in ids),"开放模板或技能列表不完整")
+        templates[row["tid"]]=ids
+    require(rule["template"] in templates and data["pick"]["template"]==rule["template"],
+            "当前玩法未开放所选模板或实际选用模板不符")
+    ids=templates[rule["template"]]
+    if rule["part"]=="other":
+        require(len(set(ids))>1,"条件不足，所选开放模板只有一种技能，未覆盖另一子技能")
+    if len(set(ids))==1:
+        expected={owner:ids[0],partner:ids[0]}
+    else:
+        expected=rule.get("assignment",{})
+        require(set(expected)=={owner,partner} and all(type(n) is int and n in ids for n in expected.values())
+                and len(set(expected.values()))==2 and text(rule.get("assignmentProof")),
+                "多技能须按当版分配依据明确双方技能，不能按列表顺序猜测")
+    icons={who:runtime["icons"][str(tid)] for who,tid in expected.items()}
+    require(all(text(x) for x in icons.values()),"缺少实际技能图标对照")
+    stages=("before","pick","loading","bar","settlement","restored")
+    last=None
+    proofs=set()
+    result=dict(open_counts=[len(v) for v in templates.values()],skill_count=len(ids))
+    for name in stages:
+        frame=data[name]
+        at=instant(frame["at"])
+        require((last is None or last<at) and all(frame[k]==rule[k] for k in ("mode","role_key","zone"))
+                and text(frame["proof"]) and frame["proof"] not in proofs,"需按原玩法逐阶段独立取证")
+        proofs.add(frame["proof"])
+        last=at
+        if name in ("before","restored"):
+            require(text(frame["choice"]),"缺少原组合技或恢复回读")
+            continue
+        require(frame["battle_key"]==rule["battle_key"],"不同对局不能拼接组合技证据")
+        if name=="bar":
+            require(frame["panel"]=="battle-bar" and frame["visible"] is True and frame["member_key"]==owner,
+                    "核实本人实战技能栏")
+            rows=[frame]
+        else:
+            rows=frame["members"]
+            require(len(rows)==2 and {m["member_key"] for m in rows}=={owner,partner},"需同场双人席位")
+        ok=True
+        for m in rows:
+            who=m["member_key"]
+            if name=="settlement":
+                # 有些结算页仅能互证同局双方。不能替没有展示的技能补值。
+                if (("comboSkill" in m and m["comboSkill"]!=expected[who])
+                        or ("icon" in m and m["icon"]!=icons[who])):
+                    ok=False
+                continue
+            if name in ("pick","loading"):
+                units=m["controllableUnitList"]
+                require(isinstance(units,list) and units,"缺少该席位首个可控单位")
+                skill=units[0]["comboSkill"]
+            else:
+                skill=m["comboSkill"]
+            require(type(skill) is int and skill>0 and text(m["icon"]),"缺少实际组合技或可见图标")
+            if skill!=expected[who] or m["icon"]!=icons[who]:
+                ok=False
+        result[name]=ok
+    result["restored"]=data["restored"]["choice"]==data["before"]["choice"]
+    return result
+
+
+def team_switch_result(rule, data):
+    # 分开核对发卡、收卡、原队变化和实际入队。邀请回执只作本次响应记录。
+    sender,receiver,*others=rule["sides"]
+    leader,subject,room=rule["leader"],rule["subject"],rule["room"]
+    teamed=rule["origin"]!="idle"
+    require(all(data.get(k) is True for k in ("authorized","controlled","testDeployment")),
+            "只核验本轮已授权测试角色")
+    trace=data["sent"]["invite"]
+    def event(key,side):
+        row=data[key]
+        require(text(trace) and row["invite"]==trace and row["side"]==side and row["leader"]==leader
+                and row["subject"]==subject and row["team_key"]==room,"发卡、收卡与回包须对应同一次邀请")
+        return instant(row["at"])
+    sent=event("sent",sender)
+    card=event("card",receiver)
+    accept=event("accept",receiver)
+    reply=event("reply",receiver)
+    require(sent<=card<=accept<=reply and data["sent"]["sent"] is True
+            and data["card"]["visible"] is True and text(data["card"]["shot"])
+            and data["accept"]["clicked"] is True and data["reply"]["method"]=="reply-invite"
+            and type(data["reply"]["code"]) is int,"缺少按时序确认的邀请卡、同意操作或对应回码")
+    if teamed:
+        banner=data["banner"]
+        opened=event("banner",receiver)
+        require(sent<=instant(banner["shownAt"])<=opened<=card and opened<instant(banner["expiresAt"])
+                and banner["visible"] is True and banner["clicked"] is True and isinstance(banner["senders"],list)
+                and banner["senders"].count(leader)==1 and banner["bound"]==leader,
+                "需在提示有效期内按唯一受控邀请人打开对应邀请卡")
+    tip=data["tip"]
+    require(accept<=event("tip",receiver) and tip["observed"] is True and text(tip["shot"])
+            and tip["shot"]!=data["card"]["shot"] and isinstance(tip["text"],str)
+            and tip["visible"] is bool(tip["text"].strip()),"未核实同意后的实际提示，漏拍不能作无提示")
+
+    def roster(row):
+        if row["team_key"] is None:
+            require(row["members"]==[],"无队时须确认成员为空")
+            return None,()
+        require(text(row["team_key"]),"缺少队号")
+        seats=lineup(row)
+        return row["team_key"],tuple(sorted((i,m["member_key"],m["virtual"]) for i,m in seats.items()))
+    def frame(key):
+        snap=data[key]
+        roles={sender:leader,receiver:subject}
+        if others:
+            roles[others[0]]=rule["mate"]
+        for side,role in roles.items():
+            row=snap[side]
+            require(row["side"]==side and row["role_key"]==role and text(row["shot"]),
+                    "需逐端回读原角色及成员席位")
+            when=instant(row["at"])
+            if key=="before":
+                require(when<=sent,"发卡前先记录两队")
+            elif key=="ready":
+                require(card<=when<=accept,"同意前须重新核实空位")
+            else:
+                require(when>=reply and row["afterReply"] is True,"须在对应回包后重新核队伍")
+        target=invite_roster(rule,snap[sender])
+        origin=roster(snap[receiver])
+        peer=roster(snap[others[0]]) if others else None
+        return target,origin,peer
+    full,old,peer=frame("before")
+    seat,ready,partner=frame("ready")
+    final,received,other=frame("final")
+    require(full and full["member_key"]!=subject and full.get("owner")!=subject and old==ready and peer==partner,
+            "需原满队与队外真人。本人替换自己分身另测，原队不能提前变化")
+    if teamed:
+        require(text(old[0]) and old[0]!=room and len(old[1])==2 and {x[0] for x in old[1]}=={1,2},
+                "未核实受邀人原双人队")
+        pos=0 if rule["origin"]=="leader" else 1
+        require(old[1][pos][1]==subject and not old[1][pos][2],"队长或队员身份不符")
+        mate=old[1][1-pos]
+        require((mate[2] and not others and pos==0) or
+                (not mate[2] and others and mate[1]==rule["mate"] and peer==old),
+                "原队友为真人时须单独核实其队号和席位")
+    else:
+        require(old==(None,()),"空闲对照不能已有队伍")
+    def same(m):
+        return bool(m and all(m.get(k)==full.get(k) for k in ("kind","owner","member_key","virtual")))
+    released=rule["target"]=="released"
+    require((seat is None) if released else same(seat),"发卡后至同意前的席位变化与用例不符")
+    joined=bool(final and final["kind"]=="player" and final["member_key"]==subject
+                and received==roster(data["final"][sender]))
+    kept=received==old and other==peer
+    return dict(code=data["reply"]["code"],notice=tip["text"],joined=joined,origin_kept=kept,
+                target_kept=same(final),lost_origin=teamed and not kept and not joined)
+
+
+def ranked_entry_result(rule, data):
+    # 先分流排位初始化和信用门槛，再核同次建队的两个画面。未读到透明度时不得补零。
+    require(data["role_key"]==rule["role_key"] and data["zone"]==rule["zone"] and data["mode"]==rule["mode"]
+            and text(data["attempt"]) and type(data["initialized"]) is bool and text(data["creditProof"])
+            and text(data["initProof"])
+            and all(type(data[k]) is int and data[k]>=0 for k in ("credit","requiredCredit"))
+            and type(data["joined"]) is bool,"需同一目标的排位初始化、当前信誉、当版要求与建队回执")
+    reason="uninitialized" if not data["initialized"] else (
+        "credit" if data["credit"]<data["requiredCredit"] else "ready")
+    require(reason==rule["gate"],"本次初始化或信誉条件与用例不符，不能判入队后的画面")
+    result=dict(gate=reason,joined=data["joined"])
+    if not data["joined"]:
+        require(data["team_key"] is None and data["members"]==[] and text(data["responseProof"]),
+                "未建队须核对空队伍和实际拦截回执")
+        if "code" in data:
+            require(type(data["code"]) is int,"返回码须为实际数值")
+            result["code"]=data["code"]
+        return result
+    require(text(data["team_key"]) and text(data["joinedAt"]) and len(data["frames"])==2,"需同队的两次独立观察")
+    shots=set()
+    for sec,frame in zip((3,6),data["frames"]):
+        require(all(frame[k]==data[k] for k in ("role_key","zone","mode","attempt","team_key"))
+                and sec<=(instant(frame["at"])-instant(data["joinedAt"])).total_seconds()<sec+1
+                and text(frame["shot"]) and frame["shot"] not in shots,
+                "按同次入队后 3 秒、6 秒独立取证")
+        seats=lineup(frame)
+        require(set(seats)=={1,2} and seats[1]["member_key"]==rule["role_key"]
+                and seats[2]["virtual"] and seats[2]["kind"]=="exclusive"
+                and seats[2]["member_key"]==rule["partner"],"需核实本次排位队的双方和专属席位")
+        shots.add(frame["shot"])
+        for key in ("team","space"):
+            panel=frame[key]
+            require(type(panel["active"]) is bool and type(panel["onScreen"]) is bool,
+                    "需分别核实面板激活及实际画面")
+            if panel["active"]:
+                alpha=panel["alpha"]
+                require(type(alpha) in (int,float) and 0<=alpha<=1,"未读到有效 CanvasGroup.alpha，重新核实组件")
+            else:
+                alpha=None
+            result[key+str(sec)]=panel["onScreen"]
+            result[key+"_alpha"+str(sec)]=alpha
+            result[key+"_consistent"+str(sec)]=(panel["active"] and alpha>0)==panel["onScreen"]
+    return result
+
+
+def client_build_status(spec, report):
+    # 构建、部署和本端就绪分别取证。只看本轮已有回执，不连接工程或服务器。
+    target = spec["clientBuild"]
+    revision = target["revision"]
+    batch = report.get("clientBuild",{})
+    deploy = batch.get("deploy",{})
+    expected = dict(zone=target["zone"],branch=target["branch"],revision=revision,
+                    build=spec["deployment"],version=spec["version"])
+    matched = text(deploy.get("proof")) and all(deploy.get(k)==v for k,v in expected.items())
+    deployed = matched and deploy.get("result")=="SUCCESS" and deploy.get("serverReady") is True
+    included = matched and deploy.get("fixIncluded") is True
+    clients = {}
+    for side,entry in batch.get("clients",{}).items():
+        sync = entry.get("sync",{})
+        runtime = entry.get("runtime",{})
+        low,high = sync.get("low"),sync.get("high")
+        updated = (sync.get("phase")=="verified" and sync.get("branch")==target["branch"]
+                   and text(sync.get("uuid")) and type(low) is int and type(high) is int
+                   and low==high==sync.get("revision")==revision and isinstance(sync.get("actual"),dict)
+                   and isinstance(sync.get("files"),dict) and isinstance(sync.get("keys"),list)
+                   and all(text(sync["files"].get(k,{}).get("after")) for k in sync["keys"]))
+        if "copy" in entry:
+            copy = entry["copy"]
+            updated = (updated and copy.get("phase")=="copy_verified" and copy.get("revision")==revision
+                       and copy.get("branch")==target["branch"] and copy.get("keys")==sync["keys"]
+                       and copy.get("checked")==len(sync["files"]))
+        running = (all(runtime.get(k)==v for k,v in expected.items()) and text(runtime.get("proof"))
+                   and runtime.get("resourcesVerified") is True and runtime.get("side")==side)
+        current = dict(low=low,high=high,updated=updated,runtime_verified=running,
+                       ready=deployed and included and updated and running)
+        if sync.get("phase")=="blocked":
+            current.update(reason=sync.get("reason","sync_blocked"),retry=False)
+            current["codes"] = [code for code in sync.get("codes",[]) if text(code)
+                                and len(code)==7 and code[0]=="E" and code[1:].isdigit()]
+        clients[side] = current
+    return dict(build=spec["deployment"],zone=target["zone"],target=revision,deployed=deployed,
+                fix_included=included,clients=clients)
+
+
+def retest_blocked(item):
+    return (item.get("phase") in ("replay","virtual","blocked","preparation")
+            or item.get("liveFrame") is False or item.get("close_allowed") is False or text(item.get("blocked")))
+
+
 CHECKS={"popup":popup_result,"profile":profile_result,"ticket":ticket_result,
         "settlement":settlement_result,"threshold":threshold_result,
         "partner_access":partner_access_result,"recovery":recovery_result,
         "seat_refresh":seat_refresh_result,"invite_retry":invite_retry_result,
+        "team_switch":team_switch_result,"ranked_entry":ranked_entry_result,
+        "appearance_team":appearance_team_result,"combo_skill":combo_skill_result,
         "waiting":waiting_result,"movement":movement_result}
 MULTI_SIDES={"settlement":2,"threshold":2,"partner_access":3,"recovery":2,
-             "seat_refresh":2,"invite_retry":3}
+             "seat_refresh":2,"invite_retry":3,"team_switch":2}
 
 
 def plan(spec, archive=None):
@@ -727,6 +1045,12 @@ def plan(spec, archive=None):
         require(text(spec.get(field)), "缺少本轮 "+field)
     if spec.get("notBefore"):
         instant(spec["notBefore"])
+    if "clientBuild" in spec:
+        target = spec["clientBuild"]
+        require(text(spec.get("deployment")) and isinstance(target,dict) and text(target.get("zone"))
+                and text(target.get("branch")) and target["branch"].startswith("^/")
+                and type(target.get("revision")) is int and target["revision"]>0,
+                "工程复测需构建标识、目标服、SVN 分支和构建修订")
     require(isinstance(spec.get("cases"),list) and spec["cases"],"请按本次功能提供用例")
     ids,old = set(),set()
     for row in spec["cases"]:
@@ -745,14 +1069,21 @@ def plan(spec, archive=None):
             require(row["mode"]!="virtual" and isinstance(rule,dict) and rule.get("type") in CHECKS,
                     "实测检查方式无效 "+key)
             if rule["type"] in MULTI_SIDES:
-                require(row["mode"]=="multi" and len(sides)==MULTI_SIDES[rule["type"]],
+                count=MULTI_SIDES[rule["type"]]
+                if rule["type"]=="team_switch" and "mate" in rule:
+                    count+=1
+                require(row["mode"]=="multi" and len(sides)==count,
                         "需按对照角色分别指定各端 "+key)
             fields={"popup":("target","opportunity"),"profile":("page","control","subject"),
                     "ticket":("room",),"settlement":("battle","relation"),"threshold":("relation",),
                     "partner_access":(),"recovery":("battle","relation"),
                     "seat_refresh":("room","member","kind","direction"),
+                    "team_switch":("room","leader","subject","origin","target"),
+                    "ranked_entry":("zone","role_key","partner","mode","gate"),
                     "waiting":("room","subject"),
                     "invite_retry":("subject","leader","other","room","otherRoom","sendEvent"),
+                    "appearance_team":("zone","role_key","partner","mode","path"),
+                    "combo_skill":("zone","role_key","partner","mode","battle_key","template","part"),
                     "movement":("zone","role_key","battle_key","page")}
             if rule["type"]=="popup" and rule.get("opportunity")=="login":
                 require(text(rule.get("trigger")) or type(rule.get("trigger")) is int,
@@ -765,6 +1096,31 @@ def plan(spec, archive=None):
                     require(type(rule.get("friend")) is bool and {"before_ok","after_ok"}<=set(row["expect"]),
                             "真人对照须指定好友关系并核对推送前后两帧 "+key)
             require(all(text(rule.get(k)) for k in fields[rule["type"]]),"实测检查范围不完整 "+key)
+            if rule["type"]=="team_switch":
+                require(rule["origin"] in ("idle","leader","member") and rule["target"] in ("full","released")
+                        and rule["leader"]!=rule["subject"] and {"joined","origin_kept","target_kept","notice"}<=set(row["expect"]),
+                        "须指定发卡时原队身份、同意时是否腾位并核对双方队伍 "+key)
+                if "mate" in rule:
+                    require(rule["origin"]!="idle" and text(rule["mate"])
+                            and rule["mate"] not in (rule["leader"],rule["subject"]),"原真人队友需要独立端 "+key)
+                else:
+                    require(rule["origin"]!="member","真人队员缺少原队长的观察端 "+key)
+            if rule["type"] in ("appearance_team","combo_skill"):
+                require(row["mode"]=="single" and rule["role_key"]!=rule["partner"],"需指定本人和另一席位 "+key)
+                if rule["type"]=="appearance_team":
+                    fields=[k for k in ("avatar","gender") if k in rule]
+                    require(rule["path"] in ("return","new") and fields and all(text(rule[k]) for k in fields)
+                            and "nickname" not in rule and all(p+"_"+v in row["expect"]
+                            for p in ("edit","restore") for v in ("profile","listing","seat")),
+                            "需分别验原队或新队的资料、列表、席位及恢复结果，不代验昵称 "+key)
+                else:
+                    require(rule["part"] in ("current","other") and
+                            {"pick","loading","bar","settlement","restored"}<=set(row["expect"]),
+                            "按当前技能和另一子技能分项核对选人至恢复 "+key)
+            if rule["type"]=="ranked_entry":
+                require(row["mode"]=="single" and rule["gate"] in ("uninitialized","credit","ready")
+                        and type(row["expect"].get("joined")) is bool
+                        and rule["partner"]!=rule["role_key"],"需指定排位前置条件和实际入队预期 "+key)
             if rule["type"]=="invite_retry":
                 require(len({rule[k] for k in ("subject","leader","other")})==3 and rule["room"]!=rule["otherRoom"]
                         and rule["sendEvent"] in ("EventTriggerProxy.onPointerClick","Button.onClick")
@@ -815,6 +1171,8 @@ def review(spec, rows, report, root=None):
     differences = {}
     observations = {}
     first_rolls = {}
+    require("clientBuild" in spec or "clientBuild" not in report,"回执含工程版本，须先核对本轮目标")
+    build = client_build_status(spec,report) if "clientBuild" in spec else None
     for row in rows:
         key = row["id"]
         item = results.get(key)
@@ -824,9 +1182,27 @@ def review(spec, rows, report, root=None):
         if item.get("phase")=="preparation":
             groups["仅准备"].append(key)
             continue
-        if text(item.get("blocked")):
+        if text(item.get("blocked")) or item.get("phase")=="blocked" or item.get("close_allowed") is False:
+            observations[key]=dict(blocked=item.get("blocked") or "本轮实测阻塞，保留待复测",close_allowed=False)
             groups["阻塞"].append(key)
             continue
+        if row["mode"]!="virtual" and (item.get("phase")=="replay" or item.get("liveFrame") is False):
+            observations[key]=dict(blocked="仅回放已有记录，没有本轮实际画面，保留待复测",
+                                   phase="replay",liveFrame=False,close_allowed=False)
+            groups["阻塞"].append(key)
+            continue
+        if build and row["mode"] in ("single","multi"):
+            sides = row["sides"] if row["mode"]=="multi" else [item.get("side")]
+            frames = item.get("frames",{})
+            if not all(text(side) and build["clients"].get(side,{}).get("ready") for side in sides):
+                observations[key]=dict(blocked="部署、本机整版更新或运行版本未核实，保留待复测",close_allowed=False)
+                groups["阻塞"].append(key)
+                continue
+            if (not isinstance(frames,dict) or not all(text(frames.get(side)) for side in sides)
+                    or len({frames[side] for side in sides})!=len(sides)):
+                observations[key]=dict(blocked="缺少各端本轮实际画面，保留待复测",close_allowed=False)
+                groups["阻塞"].append(key)
+                continue
         require(item.get("mode")==row["mode"] and item.get("version")==spec["version"],
                 "执行方式或实测版本不符 "+key)
         virtual = row["mode"]=="virtual"
@@ -858,6 +1234,8 @@ def review(spec, rows, report, root=None):
         if ready and "check" in row:
             rule=row["check"]
             try:
+                if rule["type"] in ("appearance","appearance_team","combo_skill"):
+                    rule=dict(rule,version=spec["version"])
                 if rule["type"] in MULTI_SIDES:
                     rule=dict(rule,sides=row["sides"])
                     require(len(set(evidence[s] for s in rule["sides"]))==len(rule["sides"]),"各端需分别取证")
@@ -888,6 +1266,8 @@ def review(spec, rows, report, root=None):
             differences[key] = mismatch
         groups[("虚拟" if virtual else "")+("差异" if mismatch else "通过")].append(key)
     result=dict(groups=groups,differences=differences,all_verified=len(groups["通过"])==len(rows))
+    if build:
+        result["clientBuild"]=build
     if observations:
         result["observations"]=observations
     repeated=[list(ids.values()) for ids in first_rolls.values() if len(ids)>1]

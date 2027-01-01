@@ -228,6 +228,294 @@ class EvidenceTests(unittest.TestCase):
         data["after"]["members"][1]["owner"]="other"
         self.assertEqual(self.review_seat(data,kind="clone")["groups"]["阻塞"],["seat"])
 
+    def team_appearance_receipt(self,path="return"):
+        original=dict(avatar="old",gender="a")
+        edited=dict(avatar="new",gender="b")
+        rule=dict(type="appearance_team",path=path,mode="pair",zone="zone",role_key="owner",partner="virtual",**edited)
+        def sample(n,room):
+            return dict(at="2025-01-01T00:00:0%dZ"%n,proof="frame%d"%n,team_key=room,
+                        zone="zone",version="测试版",role_key="owner",partner="virtual",mode="pair")
+        def view(n,room,values,action):
+            members=[dict(member_key="owner",seat=1,virtual=False),
+                     dict(member_key="virtual",seat=2,kind="exclusive",virtual=True,**values)] if room else []
+            return dict(sample(n,room),members=members,profile=values.copy(),listing=values.copy(),action=action)
+        room="first" if path=="return" else None
+        data=dict(testDeployment=True,authorized=True,controlled=True,renameRequested=False,
+                  before=view(0,room,original,"before"))
+        for phase,n,values in (("edit",1,edited),("restore",4,original)):
+            save=dict(sample(n,room),code=0,values=values.copy(),away=room is not None)
+            record=view(n+1,room or phase,values,"return" if room else "create")
+            data[phase]=dict(save=save,observed=record)
+        expect={p+"_"+k:True for p in ("edit","restore") for k in ("profile","listing","seat")}
+        return rule,data,expect
+
+    def test_team_appearance_new_team_and_same_team_are_independent(self):
+        for path in ("new","return"):
+            rule,data,expect=self.team_appearance_receipt(path)
+            self.assertTrue(self.review_case(rule,data,expect)["all_verified"])
+            data["edit"]["observed"]["action"]="reinvite"
+            self.assertEqual(self.review_case(rule,data,expect)["groups"]["阻塞"],["sample"])
+
+    def test_team_appearance_reinvite_cannot_erase_stale_seat_in_either_direction(self):
+        rule,data,expect=self.team_appearance_receipt()
+        for phase,n,previous in (("edit",3,data["before"]),("restore",6,data["edit"]["observed"])):
+            frame=data[phase]["observed"]
+            again=json.loads(json.dumps(frame))
+            again.update(proof=phase,action="reinvite",removed=True,at="2025-01-01T00:00:0%dZ"%n)
+            data[phase]["reinvite"]=again
+            frame["members"][1].update(previous["profile"])
+        report=self.review_case(rule,data,expect)
+        self.assertEqual(report["differences"]["sample"],["edit_seat","restore_seat"])
+        observed=report["observations"]["sample"]
+        for p in ("edit","restore"):
+            self.assertTrue(observed[p+"_reinvite_seat"] and observed[p+"_listing"])
+            self.assertFalse(observed[p+"_seat_avatar"] or observed[p+"_seat_gender"])
+        self.assertFalse(any("nickname" in key for key in observed))
+
+    def test_team_appearance_blocks_mixed_rooms_failed_save_and_missing_values(self):
+        for key in ("room","failed","missing","owner","away","old","receipt","restore"):
+            rule,data,expect=self.team_appearance_receipt()
+            step=data["edit"]
+            if key=="room":step["observed"]["team_key"]="second"
+            if key=="failed":step["save"]["code"]=1
+            if key=="missing":del step["observed"]["listing"]["gender"]
+            if key=="owner":step["observed"]["members"][1]["member_key"]="unrelated"
+            if key=="away":step["save"]["away"]=False
+            if key=="old":step["save"]["version"]="上版"
+            if key=="receipt":step["observed"]["proof"]=step["save"]["proof"]
+            if key=="restore":del data["restore"]
+            self.assertEqual(self.review_case(rule,data,expect)["groups"]["阻塞"],["sample"],key)
+        rule,data,expect=self.team_appearance_receipt("new")
+        del data["before"]["listing"]
+        self.assertEqual(self.review_case(rule,data,expect)["groups"]["阻塞"],["sample"])
+        rule,data,expect=self.team_appearance_receipt()
+        rule["nickname"]="new"
+        with self.assertRaises(ValueError):
+            self.review_case(rule,data,expect)
+
+    def test_team_appearance_only_checks_modified_fields_and_final_restore(self):
+        rule,data,expect=self.team_appearance_receipt()
+        del rule["gender"]
+        data["edit"]["observed"]["listing"].update(avatar="other",gender="a")
+        data["restore"]["observed"]["profile"]["avatar"]="new"
+        report=self.review_case(rule,data,expect)
+        self.assertNotIn("edit_seat_gender",report["observations"]["sample"])
+        self.assertEqual(report["differences"]["sample"],["edit_listing","restore_profile"])
+
+    def combo_receipt(self):
+        rule=dict(type="combo_skill",part="current",mode="pair",battle_key="game",zone="zone",
+                  role_key="owner",partner="mate",template="chosen")
+        def template(tid,mode="pair",active=True,skills=None):
+            return dict(tid=tid,mode=mode,open=active,comboSkillsTid=skills or [21])
+        rows=[template("chosen"),template("closed",active=False,skills=[21,22]),
+              template("other","solo",skills=[23,24]),template("available",skills=[23])]
+        data=dict(runtime=dict(zone="zone",mode="pair",version="测试版",proof="map",
+                               comboTemplates=rows,icons={"21":"one","22":"two"}))
+        for n,name in enumerate(("before","pick","loading","bar","settlement","restored")):
+            frame=dict(mode="pair",zone="zone",role_key="owner",at="2025-01-01T00:00:0%dZ"%n,proof=name)
+            data[name]=frame
+            if name in ("before","restored"):
+                frame.update(choice="original")
+                continue
+            frame.update(battle_key="game")
+            if name=="bar":
+                frame.update(member_key="owner",panel="battle-bar",visible=True,comboSkill=21,icon="one")
+                continue
+            frame["members"]=[dict(member_key=who) for who in ("mate","owner")]
+            if name!="settlement":
+                for member in frame["members"]:
+                    member.update(controllableUnitList=[dict(comboSkill=21),dict(comboSkill=22)],icon="one")
+        data["pick"]["template"]="chosen"
+        expect=dict(pick=True,loading=True,bar=True,settlement=True,restored=True)
+        return rule,data,expect
+
+    def test_combo_single_shared_id_never_covers_other_subskill(self):
+        rule,data,expect=self.combo_receipt()
+        report=self.review_case(rule,data,expect)
+        self.assertTrue(report["all_verified"])
+        self.assertEqual(report["observations"]["sample"]["open_counts"],[1,1])
+        rule["part"]="other"
+        report=self.review_case(rule,data,expect)
+        self.assertEqual(report["groups"]["阻塞"],["sample"])
+        self.assertIn("条件不足",report["observations"]["sample"]["blocked"])
+        self.assertFalse(report["all_verified"])
+
+    def test_combo_checks_both_slots_icon_bar_and_original_mode(self):
+        rule,data,expect=self.combo_receipt()
+        data["pick"]["members"][0]["controllableUnitList"][0]["comboSkill"]=22
+        data["loading"]["members"][1]["icon"]="different"
+        data["bar"]["comboSkill"]=22
+        data["settlement"]["members"][0]["icon"]="different"
+        data["restored"]["choice"]="changed"
+        self.assertEqual(self.review_case(rule,data,expect)["differences"]["sample"],list(expect))
+
+    def test_combo_requires_runtime_and_same_battle(self):
+        for key in ("instance","mode","version","closed","template","unit","icon","bar","team","restore"):
+            rule,data,expect=self.combo_receipt()
+            if key=="instance":data["loading"]["battle_key"]="old"
+            if key=="mode":data["runtime"]["mode"]="solo"
+            if key=="version":data["runtime"]["version"]="old"
+            if key=="closed":data["runtime"]["comboTemplates"][0]["open"]=False
+            if key=="template":data["pick"]["template"]="available"
+            if key=="unit":data["pick"]["members"][1]["controllableUnitList"]=[]
+            if key=="icon":del data["pick"]["members"][0]["icon"]
+            if key=="bar":data["bar"]["member_key"]="mate"
+            if key=="team":data["settlement"]["members"][1]["member_key"]="other"
+            if key=="restore":data["restored"]["mode"]="other"
+            self.assertEqual(self.review_case(rule,data,expect)["groups"]["阻塞"],["sample"],key)
+
+    def test_combo_multiple_subskills_require_current_assignment(self):
+        rule,data,expect=self.combo_receipt()
+        rule["part"]="other"
+        data["runtime"]["comboTemplates"][0]["comboSkillsTid"]=[22,21]
+        self.assertEqual(self.review_case(rule,data,expect)["groups"]["阻塞"],["sample"])
+        rule.update(assignment={"owner":21,"mate":22},assignmentProof="actualRules")
+        self.assertEqual(self.review_case(rule,data,expect)["differences"]["sample"],["pick","loading"])
+        for name in ("pick","loading"):
+            mate=data[name]["members"][0]
+            mate["controllableUnitList"][0]["comboSkill"]=22
+            mate["icon"]="two"
+        self.assertTrue(self.review_case(rule,data,expect)["all_verified"])
+
+    def switch_receipts(self,origin="leader",released=False,virtual=False):
+        sides=["A","B"]
+        rule=dict(type="team_switch",room="pair",leader="lead",subject="guest",origin=origin,
+                  target="released" if released else "full")
+        teamed=origin!="idle"
+        if teamed and not virtual:
+            sides.append("C")
+            rule["mate"]="friend"
+        data=dict(authorized=True,controlled=True,testDeployment=True)
+        def at(sec):
+            return "2025-01-01T00:00:%02dZ"%sec
+        def event(side,sec,**details):
+            return dict(side=side,at=at(sec),leader="lead",subject="guest",team_key="pair",invite="one",**details)
+        data.update(sent=event("A",2,sent=True),card=event("B",5,visible=True,shot="card"),
+                    accept=event("B",7,clicked=True),reply=event("B",7,method="reply-invite",code=0),
+                    tip=event("B",7,observed=True,shot="same-second",visible=False,text=""))
+        if teamed:
+            data["banner"]=event("B",4,shownAt=at(3),expiresAt=at(8),visible=True,clicked=True,
+                                 senders=["other","lead"],bound="lead")
+        def frame(side,uid,team,sec,members):
+            return dict(side=side,role_key=uid,team_key=team,matching=False,capacity=2,
+                        at=at(sec),shot=side+str(sec),afterReply=sec==8,
+                        members=[dict(seat=i,member_key=m,virtual=m=="bot",
+                                      kind="exclusive" if m=="bot" else "player") for i,m in enumerate(members,1)])
+        peer="bot" if virtual else "friend"
+        original=["guest",peer] if origin=="leader" else [peer,"guest"]
+        for key,sec in (("before",1),("ready",6),("final",8)):
+            team=["lead","bot"]
+            if released and sec>=6:
+                team=["lead","guest"] if sec==8 else ["lead"]
+            snap=data[key]={"A":frame("A","lead","pair",sec,team)}
+            if sec==8 and released:
+                snap["B"]=frame("B","guest","pair",sec,team)
+            elif teamed:
+                snap["B"]=frame("B","guest","old",sec,original)
+            else:
+                snap["B"]=frame("B","guest",None,sec,[])
+            if "C" in sides:
+                snap["C"]=frame("C","friend","old",sec,["friend"] if sec==8 and released else original)
+        if not released:
+            data["reply"]["code"]=11
+            data["tip"].update(visible=True,text="队伍人数已满")
+        expected=dict(joined=released,target_kept=not released,origin_kept=not released,
+                      notice=data["tip"]["text"],code=data["reply"]["code"])
+        return rule,data,expected
+
+    def test_switch_keeps_delivery_and_join_separate(self):
+        for origin,virtual in (("idle",False),("leader",True),("leader",False),("member",False)):
+            for released in (False,True):
+                rule,data,expected=self.switch_receipts(origin,released,virtual)
+                with self.subTest(origin=origin,virtual=virtual,released=released):
+                    self.assertTrue(self.invitation_review(rule,data,expected)["all_verified"])
+
+    def test_zero_reply_with_lost_team_is_a_difference_even_when_no_prompt(self):
+        for origin,virtual in (("leader",True),("leader",False),("member",False)):
+            rule,data,expected=self.switch_receipts(origin,False,virtual)
+            data["reply"]["code"]=0
+            data["tip"].update(visible=False,text="")
+            data["final"]["B"].update(team_key=None,members=[])
+            if not virtual:
+                data["final"]["C"].update(team_key=None,members=[])
+            report=self.invitation_review(rule,data,expected)
+            self.assertEqual(report["groups"]["差异"],["sample"])
+            row=report["observations"]["sample"]
+            self.assertTrue(row["lost_origin"] and row["target_kept"])
+            self.assertFalse(row["joined"])
+            self.assertEqual(set(report["differences"]["sample"]),{"origin_kept","code","notice"})
+
+    def test_switch_blocks_stale_banner_wrong_uid_and_missing_proof(self):
+        for group,change in (("banner",dict(senders=["lead","lead"])),("banner",dict(bound="other")),
+                             ("banner",dict(expiresAt="2025-01-01T00:00:04Z")),("card",dict(visible=False)),
+                             ("reply",dict(code=False)),("reply",dict(invite="different")),
+                             ("reply",dict(method="sendInvitation")),("tip",dict(observed=False))):
+            rule,data,expected=self.switch_receipts()
+            data[group].update(change)
+            with self.subTest(change=change):
+                self.assertEqual(self.invitation_review(rule,data,expected)["groups"]["阻塞"],["sample"])
+        for key,side in (("ready","A"),("before","C"),("final","B")):
+            rule,data,expected=self.switch_receipts("member",True)
+            if side=="A":
+                data[key][side]["members"]=data["before"][side]["members"]
+            elif side=="C":
+                data[key][side]["team_key"]="other"
+            else:
+                data[key][side]["afterReply"]=False
+            self.assertEqual(self.invitation_review(rule,data,expected)["groups"]["阻塞"],["sample"])
+
+    def test_switch_requires_both_sides_to_confirm_joining(self):
+        rule,data,expected=self.switch_receipts("leader",True)
+        data["final"]["B"].update(team_key=None,members=[])
+        self.assertIn("joined",self.invitation_review(rule,data,expected)["differences"]["sample"])
+
+    def ranked_receipt(self):
+        rule=dict(type="ranked_entry",zone="dev",role_key="guest",partner="bot",mode="rank",gate="ready")
+        common=dict(zone="dev",role_key="guest",mode="rank",attempt="new",team_key="one")
+        data=dict(common,initProof="ranking",credit=72,requiredCredit=70,creditProof="profile",initialized=True,
+                  joined=True,joinedAt="2025-01-01T00:00:00Z",frames=[])
+        for sec in (3,6):
+            data["frames"].append(dict(common,at="2025-01-01T00:00:0%dZ"%sec,shot="frame%d"%sec,
+                                  members=[dict(seat=1,member_key="guest",virtual=False),
+                                           dict(seat=2,member_key="bot",kind="exclusive",virtual=True)],
+                                  team=dict(active=True,alpha=1,onScreen=True),
+                                  space=dict(active=True,alpha=0,onScreen=False)))
+        return rule,data,dict(joined=True,team3=True,team6=True,space3=False,space6=False,
+                              team_consistent3=True,team_consistent6=True,space_consistent3=True,space_consistent6=True)
+
+    def test_ranked_gate_and_credit_use_current_requirements(self):
+        for gate in ("credit","uninitialized"):
+            rule,data,expected=self.ranked_receipt()
+            data.update(initialized=gate!="uninitialized",credit=68 if gate=="credit" else 70,
+                        joined=False,team_key=None,members=[],responseProof="notice",frames=[])
+            self.assertEqual(self.review_case(rule,data,expected)["groups"]["阻塞"],["sample"])
+            rule["gate"]=gate
+            want=dict(joined=False,gate=gate)
+            if gate=="uninitialized":
+                data["code"]=want["code"]=317
+            self.assertTrue(self.review_case(rule,data,want)["all_verified"])
+
+    def test_active_space_with_zero_alpha_and_delayed_overlap(self):
+        rule,data,expected=self.ranked_receipt()
+        data["credit"]=data["requiredCredit"]
+        self.assertTrue(self.review_case(rule,data,expected)["all_verified"])
+        data["frames"][1]["space"].update(alpha=1,onScreen=True)
+        self.assertEqual(self.review_case(rule,data,expected)["differences"]["sample"],["space6"])
+        data["frames"][1]["space"]["onScreen"]=False
+        self.assertEqual(self.review_case(rule,data,expected)["differences"]["sample"],["space_consistent6"])
+
+    def test_canvas_missing_wrong_time_or_team_never_counts_as_hidden(self):
+        for value in (False,None,-1,"0",2):
+            rule,data,expected=self.ranked_receipt()
+            data["frames"][0]["space"]["alpha"]=value
+            self.assertEqual(self.review_case(rule,data,expected)["groups"]["阻塞"],["sample"])
+        for change in (dict(shot="frame3"),dict(team_key="previous"),dict(at="2025-01-01T00:00:05Z"),
+                       dict(attempt="other"),dict(members=[])):
+            rule,data,expected=self.ranked_receipt()
+            data["frames"][1].update(change)
+            self.assertEqual(self.review_case(rule,data,expected)["groups"]["阻塞"],["sample"])
+
+
     def invitation_frame(self,step,full=False):
         frame=self.seat_receipt()["before"]
         frame.update(capacity=2,selected="partners",at="2025-01-01T00:00:%02dZ"%step,shot="frame%d"%step)
@@ -241,7 +529,7 @@ class EvidenceTests(unittest.TestCase):
         meta=dict(feature="邀请",round="t",version="v")
         if rule["type"]=="waiting":
             return self.review_case(rule,data,expected)
-        sides=["A","B","C"]
+        sides=["A","B","C"] if rule["type"]!="team_switch" or "mate" in rule else ["A","B"]
         case=dict(id="sample",mode="multi",sides=sides,steps="逐端回读",check=rule,expect=expected)
         item=dict(mode="multi",phase="acceptance",at="2025-01-01T01:01:00Z",version="v",
                   evidence={s:"proof-"+s for s in sides},actual=data)

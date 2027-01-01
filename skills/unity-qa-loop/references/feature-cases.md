@@ -9,6 +9,29 @@
 3. 有同功能旧表时，在清单顶层填 `sourceId`，用例的 `old` 写原编号。用 `bug_delivery.py archive` 的结果作 `--archive`。清单应覆盖全部旧编号，包括已通过项。一条旧问题可关联多条用例。缺号、来源不符、清单混入其他功能时先核对。
 4. 按本轮指定时间填写含时区的 `notBefore`，指定部署时填 `deployment`。只在确有要求时填。先核实目标提交已进入部署且运行版本相符。时间到达或一次成功构建都不能单独证明版本可测。准备记录用 `phase=preparation`，正式验收另取证。
 
+## 工程版本与回放证据
+
+需要更新客户端的复测，在 `cases.json` 顶层保留 `deployment` 并增加 `clientBuild`，用[部署与本机就绪](build.md#部署与本机就绪分开记录)的独立回执核验。独立服务端、纯配置和虚拟逻辑仍按原方式执行。
+
+```json
+{"deployment":"build-2","clientBuild":{"zone":"dev","branch":"^/demo","revision":14}}
+```
+
+`observations.json` 顶层增加 `clientBuild`。`deploy` 记已核实的部署与修复归属，每端 `sync` 取本次整版更新或阻塞回执，`runtime` 记实际核过的版本、资源与目标服。缺少运行回读时不补成功值。
+
+```json
+{"clientBuild":{
+  "deploy":{"build":"build-2","version":"v2","zone":"dev","branch":"^/demo","revision":14,
+            "result":"SUCCESS","serverReady":true,"fixIncluded":true,"proof":"deployment"},
+  "clients":{"A":{"sync":{"phase":"blocked","reason":"svn_authentication","target":14,
+                  "branch":"^/demo","codes":["E170013","E215004"],"low":10,"high":10,"retry":false}}}
+}}
+```
+
+- 更新核实后 `sync` 用 `phase=verified` 的完整回执；无版本库的隔离端另附同源 `copy` 回执。`runtime` 含实际核过的 `side、build、version、zone、branch、revision、resourcesVerified、proof`，其中 `resourcesVerified` 只在运行读取也一致时填真。
+- 正式记录仍要有当前 `deployment` 和实际证据。单端记录补 `side`，多端沿用 `sides`。`review` 分开返回 `clientBuild.deployed、fix_included` 与各端 `updated、runtime_verified、ready`。实际画面缺失时不记通过。
+- 可把原实机事件、推送顺序和席位快照用于离线回放，注明来源版本、原始值、回放结果及未覆盖项。原实机用例写 `{"phase":"replay","liveFrame":false,"evidence":"archived-events"}`，保留原资料版本，结果标「仅回放，没有本轮实际画面」，`close_allowed=false`。即使事件顺序和席位刷新符合预期，也不能推断真实界面已刷新、关闭原单或回填通过。纯逻辑用例继续用 `virtual`。
+
 ## 执行和证据
 
 | 方式 | 操作与证据 |
@@ -69,6 +92,10 @@ if ($LASTEXITCODE) { throw '先核对本轮清单' }
 | `movement` | 确认同场席位，检查摇杆出现、输入历史和实际位置变化。回合制玩法另按回合、技能及伤害留证。 |
 | `ticket` | 核对当前费用、授权范围、消耗前后库存及付费资产，分别确认建房和退出结果。 |
 | `settlement`、`recovery` | 比较双方战前、重连、首帧、稳定页、返厅的同场明细和累计值。违规、快捷结束和缺明细场次单列。累计显示正确不证明正常收益。 |
+| `appearance_team` | 同一受控角色和专属成员分两次取证：暂离后回原队、保存后新建队伍，逐项对照资料、列表和席位，并恢复原值。 |
+| `team_switch` | 组队中收卡或换队：核对提示有效期、卡片、同意回执、实际提示，以及三端发卡前、同意前和回包后的队伍快照。 |
+| `ranked_entry` | 排位入口与显示：核对初始化、信誉门槛和建队回执，入队后两次采样核对界面激活层级、透明度与实际可见结果。 |
+| `combo_skill` | 按当前玩法和实机开放的组合技模板，逐席核实选人、加载、技能栏、结算与恢复。 |
 
 例如，已确认同一对象的等待画面应由图片显示，按钮不可用。
 
@@ -81,6 +108,47 @@ if ($LASTEXITCODE) { throw '先核对本轮清单' }
   "expect": {"waiting_source": "image", "waiting_actionable": false}
 }
 ```
+
+### 返回原队与改后新组队
+
+同一名受控角色和同一专属成员分两次取证：`return` 已在队，暂离后修改并返回原队；`new` 未组队，修改后新建队伍。每次先保存原头像、性别和队伍状态，只验实际修改的字段，不验证未改的昵称。两条路径都要核对保存成功回码并恢复原值，查看资料、列表和席位三处；仍需重邀才刷新时，单独保留重邀前的差异和重邀结果。
+
+```json
+{"id":"look-return","mode":"single","steps":"暂离修改，再回原队核对并恢复",
+ "check":{"type":"appearance_team","zone":"zone","role_key":"owner","partner":"virtual","mode":"pair","path":"return","avatar":"new","gender":"b"},
+ "expect":{"edit_profile":true,"edit_listing":true,"edit_seat":true,"restore_profile":true,"restore_listing":true,"restore_seat":true}}
+```
+
+- `actual` 先确认 `authorized、testDeployment、controlled` 和 `renameRequested=false`。按时间记录 `before`、`edit`、`restore` 各自的 `save、observed`，做过同队移出重邀才附 `reinvite`。每份留 `at、proof、version、zone、role_key、partner、mode、team_key`，成功回码按当版核对。
+- `profile、listing` 和成员席位中的目标字段填原始观测值。用 `observations` 逐项定位，例如 `edit_seat_avatar=false`、`edit_reinvite_seat_avatar=true` 表示返回时未刷新，重邀后恢复。
+
+### 换队与排位回执
+
+`team_switch` 用于组队中收到邀请卡后的换队。`sides` 依次为邀请人、受邀人和原真人队友；原队友为虚拟角色或受邀人空闲时去掉第三端和 `mate`。`origin` 取 `idle、leader、member`，`target` 取 `full、released`，指同意时目标队仍满或已腾位。
+
+```json
+{"id":"switch","mode":"multi","sides":["A","B","C"],"steps":"对方仍满员，队员打开邀约并同意，三端核实队伍",
+ "check":{"type":"team_switch","leader":"lead","subject":"guest","mate":"friend","room":"pair","origin":"member","target":"full"},
+ "expect":{"joined":false,"target_kept":true,"origin_kept":true,"notice":"队伍人数已满"}}
+```
+
+- `actual` 先确认 `authorized、controlled、testDeployment`。发卡、收卡、同意和回包须对应同一次邀请。已在队时另记 `banner`（提示出现与失效时间、打开时刻、`visible、clicked、senders、bound`），`reply` 记 `method=reply-invite` 和实际数值 `code`，`tip` 记同意后的真实提示；漏拍不能按无提示处理。
+- `before、ready、final` 分别存发卡前、同意前和回包后各端的完整成员快照。空队用 `team_key=null` 和空成员列表。回包后目标队出现同一真人席位才算入队。原文变化但未进新队的样本单列 `lost_origin`。腾位对照改为 `target=released`。
+- `ranked_entry` 用于从专属成员入口进入双人排位，单端按 `zone/role_key/partner/mode` 定位。`gate` 取 `uninitialized、credit、ready`，记录初始化、信誉当前值和当版门槛及各自凭据。未入队时核对空队和实际响应回执；入队后从 `joinedAt` 起第 3、6 秒各取一张完整画面，核对两个界面各自的激活层级、`CanvasGroup.alpha` 和实际可见结果。透明度缺失不能补 0 或按隐藏处理。
+
+### 双人组合技回执
+
+按实际开放模板逐席核对。当前模板用 `part="current"`；需要另一子技能时另列编号改用 `part="other"`，开放模板只有一种技能时该项记阻塞并保留前一项结论。
+
+```json
+{"id":"pair-current","mode":"single","steps":"对照当版技能模板，逐席核实到结算并恢复",
+ "check":{"type":"combo_skill","zone":"zone","role_key":"owner","partner":"mate","mode":"pair","template":"chosen","battle_key":"game","part":"current"},
+ "expect":{"pick":true,"loading":true,"bar":true,"settlement":true,"restored":true}}
+```
+
+`actual.runtime` 留 `zone、version、mode、proof`，将当前玩法的组合技模板展开为含 `mode、open、tid、comboSkillsTid` 的数组 `comboTemplates`，技能编号保留数值，`icons` 以技能编号字符串映射图标。多技能再在 `check` 给出按成员分配的 `assignment` 和依据 `assignmentProof`。
+
+依次记录 `before、pick、loading、bar、settlement、restored`，每份有 `at、proof、mode、zone、role_key`。首尾的 `choice` 用原玩法完整槽位选择的稳定代号，中间四份均要 `battle_key`。`pick.template` 填实际选用模板。选人和加载按成员记 `member_key、icon、controllableUnitList`，其中首个单位含 `comboSkill`；技能栏记本人 `member_key、panel、visible、comboSkill、icon`，`panel` 为 `battle-bar`。结算用同场两名成员复核，未展示的技能不补值。
 
 ## 独立逻辑回放
 

@@ -133,8 +133,46 @@ def location(url):
     return page,query[0][1] if query else parts[-1]
 
 
+def window_events(path, scope, event):
+    # 字节偏移按同一份封存原件计算。逐行扫完整区间，仅返回位置，不外带日志正文。
+    start,end=scope["startOffset"],scope["endOffset"]
+    markers=scope["startLine"],scope["endLine"]
+    tag=scope["tag"]
+    require(type(start) is int and type(end) is int and 0<=start<end<=path.stat().st_size,
+            "请核对原件和同场字节范围")
+    require(all(isinstance(v,str) and v.strip() and not any(c in v for c in "\r\n")
+                for v in (*markers,tag,event)) and markers[0]!=markers[1],"缺少同场起止行或特征事件")
+    first,last=(s.encode("utf-8") for s in markers)
+    key=re.compile(rb"(?<![\w-])"+re.escape(tag.encode("utf-8"))+rb"(?![\w-])")
+    require(key.search(first) and key.search(last),"同场边界与战局标记不符")
+    # 日志同段出现其他战局标记时，不将交错事件归给当前战局。
+    field,sep,_=tag.rpartition("=")
+    marker=re.compile(rb"(?<![\w-])"+re.escape((field+sep).encode("utf-8"))) if field and sep else None
+    hits=[]
+    needle=event.encode("utf-8")
+    with path.open("rb") as stream:
+        if start:
+            stream.seek(start-1)
+            require(stream.read(1)==b"\n","起点不在行首")
+        while stream.tell()<end:
+            pos=stream.tell()
+            line=stream.readline()
+            raw=line.rstrip(b"\r\n")
+            require(line and stream.tell()<=end and (raw==first)==(pos==start)
+                    and (raw==last)==(stream.tell()==end),"同场边界缺失、重复或日志已变化")
+            if marker:
+                require(all(key.match(raw,m.start()) for m in marker.finditer(raw)),"区间内混有其他战局")
+            if needle in raw:
+                hits.append(pos)
+    return hits
+
+
 def battle_event(path, event, scope):
-    # 同一批可能有多场。事件同行带战局字段，或以用户核实的同场起止原文限定唯一片段。
+    # 同一批可能有多场。提供偏移时不能退回整份日志检索。
+    if "startOffset" in scope or "endOffset" in scope:
+        require(all(k in scope for k in ("startOffset","endOffset","startLine","endLine","tag")),
+                "同场起止偏移及原文须成对提供")
+        return len(window_events(path,scope,event))==1
     tag=scope.get("tag")
     end=scope.get("endLine")
     require(isinstance(tag,str) and tag.strip() and not any(c in tag for c in "\r\n")

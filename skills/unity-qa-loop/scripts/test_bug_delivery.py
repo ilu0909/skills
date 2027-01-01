@@ -21,6 +21,23 @@ import resolve_owner as owner
 from watch_build import load
 
 
+class BlockedReviewTests(unittest.TestCase):
+    def test_replay_and_sync_failure_do_not_close_issues(self):
+        snapshot=dict(sourceId="source",cases=[{"编号":"T-1"}])
+        for flags in (dict(phase="replay"),dict(liveFrame=False),dict(close_allowed=False),
+                      dict(phase="blocked"),dict(blocked="本机未更新")):
+            row=dict(flags,status="通过",version="sample",evidence="old")
+            outcomes=dict(sourceId="source",results={"T-1":row})
+            for label in ("通过","复现","设计如此"):
+                row.update(status=label,reason="旧记录")
+                with self.assertRaisesRegex(ValueError,"工程阻塞"):
+                    delivery.review(snapshot,outcomes)
+            row.update(status="阻塞",reason="等待实机")
+            self.assertEqual(delivery.review(snapshot,outcomes)["groups"]["阻塞"],["T-1"])
+            with self.assertRaisesRegex(ValueError,"保留原 BUG"):
+                delivery.verify_retest(dict(flags,changes={"H":"已通过"}))
+
+
 class DeliveryTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -277,6 +294,169 @@ class DeliveryTests(unittest.TestCase):
                 snap["sheetId"]="other"
             with self.subTest(change=change), self.assertRaises(ValueError):
                 delivery.verify_retest(other)
+
+    def shared_receipt(self,append=False):
+        data,step=self.content_receipt(append)
+        rows=[["T-"+str(i),"问题"+str(i),"","乙服 重现","乙版 故障"+str(i),"","正常","待处理","甲"]
+              for i in range(2,7)]
+        for values in (data["expected"],data["after"]["values"],step["after"]["values"]):
+            values[3:5]=["甲服 邀请","甲新版 换队异常"]
+        if not append:
+            before=data["before"]["values"]
+            before[3:5]=["甲服 邀请","甲旧版 旧记录"]
+            rows.append(before[:])
+        data.update(multiServer=True,scope=dict(id="table",sheetId="bugs",complete=True,
+                    zone="甲服",version="甲新版",deployments={"甲服":["甲新版","甲旧版"],"乙服":["乙版"]},
+                    rows=rows,last=len(rows)+1))
+        return data,step
+
+    def test_shared_table_rechecks_whole_page_then_only_same_server(self):
+        data,step=self.shared_receipt()
+        data["scope"]["rows"][0][1]=data["before"]["values"][1]
+        self.assertEqual(delivery.check(data,"scope")["related"],[2])
+        self.assertTrue(delivery.check(data,"content")["verified"])
+        data["imageWrite"]=step
+        self.assertTrue(delivery.check(data,"image")["verified"])
+        self.data["target"]["dropdown"]["last"]=20
+        data["after"]["dropdown"]=self.data["target"]["dropdown"]
+        data["before"]["dropdown"]=self.data["target"]["dropdown"]
+        data.update(includeDesign=True,changes={"E":data["expected"][4]})
+        self.assertTrue(delivery.check(data,"retest")["verified"])
+
+    def supplement_receipt(self,old=True):
+        data,_=self.shared_receipt()
+        data["scope"].update(zone="乙服",version="乙版")
+        values=data["before"]["values"]
+        before=self.log_receipt()["after" if old else "before"]
+        if not old:
+            values[5]=""
+        values[4]="甲旧版 换队异常"
+        data["scope"]["rows"][-1]=values[:]
+        before.update(values=values[:],actual=dict(rowIndices=[7],colIndices=["E"],cells=[[dict(value=values[4])]]))
+        data["supplement"]=dict(originZone="甲服",originVersion="甲旧版",sameSteps=True,sameSymptom=True,
+                                reproduced=True,steps="乙服 邀请",proof="new-evidence",text="乙服 乙版 再次换队异常")
+        link=deepcopy(self.log_receipt()["after"]["log"]["cells"][0][0]["richText"]["texts"][0])
+        link["link"]=link["link"].replace("test.log","again.log")
+        extra="\n"+data["supplement"]["text"]
+        after=deepcopy(before)
+        parts=[dict(type="text",text=values[4]+extra+(" " if old else ""))]
+        if old:
+            parts.append(link)
+        after["actual"]["cells"]=[[dict(richText=dict(texts=parts))]]
+        after["values"][4]="".join(p["text"] for p in parts)
+        data.update(before=before,after=after,ranges=["E7"])
+        if not old:
+            filled=deepcopy(after)
+            filled["values"][5]=link["text"]
+            filled["log"]["cells"]=[[dict(richText=dict(texts=[link]))]]
+            data["logFill"]=dict(after=filled,ranges=["F7"])
+        return data,{data["bug"]:link["link"]}
+
+    def test_supplement_keeps_original_server_and_verified_log(self):
+        for old in (True,False):
+            data,links=self.supplement_receipt(old)
+            with self.assertRaises(ValueError):
+                delivery.check(data,"scope")
+            self.assertTrue(delivery.check(data,"supplement",links=links)["verified"])
+            if not old:
+                data["logFill"]["after"]["values"][4]="原文丢失"
+                with self.assertRaises(ValueError):
+                    delivery.check(data,"supplement",links=links)
+
+    def test_cross_server_supplement_rejects_overwrite_or_unproven_match(self):
+        for key in ("photo","original","prefix","link","progress","moved","version","steps","symptom",
+                    "missing","written","blank","old","status","server","verified"):
+            data,links=self.supplement_receipt()
+            after=data["after"]
+            item=data["supplement"]
+            pieces=after["actual"]["cells"][0][0]["richText"]["texts"]
+            if key=="photo":after["image"]["cells"]=[[{}]]
+            if key=="original":after["log"]["cells"]=[[{}]]
+            if key=="prefix":
+                pieces[0]["text"]="新文字"
+                after["values"][4]="新文字"+pieces[1]["text"]
+            if key=="link":pieces[1]["link"]+="x"
+            if key=="progress":after["values"][7]="已通过"
+            if key=="moved":data["scope"]["rows"].reverse()
+            if key=="version":item["originVersion"]="甲新版"
+            if key=="steps":item["sameSteps"]=False
+            if key=="symptom":item["sameSymptom"]=False
+            if key=="missing":item["reproduced"]=False
+            if key=="written":data["ranges"]=["E7:H7"]
+            if key=="blank":item["proof"]=""
+            if key=="old":item["text"]="甲服 甲新版 换队异常"
+            if key=="status":after["dropdown"]["multi"]=True
+            if key=="server":data["scope"]["zone"]="甲服"
+            if key=="verified":links={}
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                delivery.check(data,"supplement",links=links)
+
+    def test_shared_table_blocks_unverified_mixed_shifted_or_wrong_build(self):
+        for key in ("other","mixed","shifted","version","truncated","sheet","omitted","stale","incomplete"):
+            data,_=self.shared_receipt()
+            scope=data["scope"]
+            if key in ("other","mixed"):
+                values=data["before"]["values"]
+                values[3:5]=["乙服 操作","乙版 事件" if key=="other" else "甲旧版 事件"]
+                scope["rows"][-1]=values[:]
+            elif key=="shifted":
+                scope["rows"].reverse()
+            elif key=="version":
+                data["after"]["values"][4]="甲旧版 记录"
+            elif key=="truncated":
+                scope["rows"].pop(1)
+            elif key=="sheet":
+                scope["sheetId"]="other"
+            elif key=="omitted":
+                del data["scope"]
+            elif key=="stale":
+                scope["rows"][-1][1]="标题已改"
+            else:
+                scope["complete"]=False
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                delivery.check(data,"content")
+
+    def test_new_rows_cannot_duplicate_other_servers_by_id_title_or_symptom(self):
+        data,step=self.shared_receipt(True)
+        self.assertTrue(delivery.check(data,"content")["verified"])
+        data["imageWrite"]=step
+        self.assertTrue(delivery.check(data,"image")["verified"])
+        for col,value in ((0,"T-7"),(1," 测 试 "),(4,"乙版 换队异常")):
+            trial=deepcopy(data)
+            trial["scope"]["rows"][0][col]=value
+            with self.subTest(col=col),self.assertRaises(ValueError):
+                delivery.check(trial,"scope")
+            with self.assertRaises(ValueError):
+                delivery.check(trial,"image")
+
+    def test_non_adjacent_progress_reference_and_rich_cells(self):
+        data,_=self.shared_receipt()
+        before=data["before"]
+        before["values"][5]="查看日志"
+        before["log"]=self.log_receipt()["after"]["log"]
+        before["image"]=self.log_receipt()["before"]["image"]
+        data["scope"]["rows"][-1]=before["values"][:]
+        data["after"]=deepcopy(before)
+        data["current"]=dict(id="table",sheetId="bugs",bug="T-7",row=7,dropdown=deepcopy(before["dropdown"]))
+        ref=deepcopy(data["current"])
+        ref.update(row=3,bug="T-3")
+        ref["dropdown"].update(first=3,last=3)
+        data["reference"]=ref
+        self.assertTrue(delivery.check(data,"progress")["verified"])
+        for key in ("neighbor","image","link","wrong-sheet"):
+            trial=deepcopy(data)
+            if key=="neighbor":
+                ref=trial["reference"]
+                ref.update(row=6,bug="T-6")
+                ref["dropdown"].update(first=6,last=6)
+                ref["dropdown"]["options"].pop()
+                del ref["dropdown"]["colorValueMap"]["设计如此"]
+            elif key=="wrong-sheet":
+                trial["reference"]["sheetId"]="other"
+            else:
+                trial["after"]["image" if key=="image" else "log"]["cells"]=[[{}]]
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                delivery.check(trial,"progress")
 
     def test_progress_compares_new_row_to_actual_single_select(self):
         def cell(row):
@@ -756,6 +936,28 @@ class LogTests(unittest.TestCase):
                              (dict(directoryMatches=True),{}),({},dict(key="other")),({},dict(tag="another"))):
             with patch.dict(self.record,record),patch.dict(self.item["battle"],scope),self.assertRaises(ValueError):
                 logs.checked_link(self.portal,self.folder,self.issue,self.item)
+
+    def test_battle_offsets_keep_late_event_and_exclude_neighbours(self):
+        file=self.root/"window.log"
+        start,end="开始 battleId=71","结束 battleId=71"
+        header="上场 PopupEvent 抽取\r\n".encode()
+        chunk=("\r\n".join([start]+["PopupEvent 等待"]*55+["PopupEvent 抽取",end])+"\r\n").encode()
+        file.write_bytes(header+chunk+header)
+        scope=dict(tag="battleId=71",startLine=start,endLine=end,startOffset=len(header),endOffset=len(header+chunk))
+        self.assertEqual(len(logs.window_events(file,scope,"PopupEvent")),56)
+        self.assertTrue(logs.battle_event(file,"抽取",scope))
+        self.assertFalse(logs.battle_event(file,"等待",scope))
+        self.assertFalse(logs.battle_event(file,"上场",scope))
+        for edit in (dict(startOffset=1),dict(endOffset=len(header+chunk)-1),dict(tag="battleId=7"),
+                     dict(startOffset=False),dict(endOffset=len(header+chunk+header)),dict(startLine="其他 battleId=71")):
+            with self.assertRaises(ValueError):
+                logs.battle_event(file,"抽取",dict(scope,**edit))
+        file.write_bytes(header+chunk.replace(b"PopupEvent",b"battleId=712",1)+header)
+        with self.assertRaisesRegex(ValueError,"混有其他战局"):
+            logs.battle_event(file,"抽取",scope)
+        del scope["endOffset"]
+        with self.assertRaises(ValueError):
+            logs.battle_event(file,"抽取",scope)
 
     def test_battle_event_does_not_cross_sessions_or_match_shorter_id(self):
         file=self.root/"multiple.log"

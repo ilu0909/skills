@@ -223,6 +223,75 @@ class FeatureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.review()
 
+    def build_receipt(self):
+        target=dict(zone="dev",branch="^/demo",revision=14)
+        self.spec.update(deployment="build-2",clientBuild=target)
+        actual=dict(target,build="build-2",version="v2")
+        deploy=dict(actual,result="SUCCESS",serverReady=True,fixIncluded=True,proof="deployment")
+        runtime=dict(actual,side="A",resourcesVerified=True,proof="runtime")
+        sync=dict(phase="verified",branch="^/demo",uuid="repo",low=14,high=14,revision=14,
+                  actual={},files={"target.lua":dict(after="checked")},keys=["target.lua"])
+        self.report["clientBuild"]=dict(deploy=deploy,clients={"A":dict(sync=sync,runtime=runtime)})
+        item=self.add("case","single")
+        item.update(side="A",frames={"A":"current"},deployment="build-2")
+        return deploy,sync,runtime,item
+
+    def test_deployed_and_auth_blocked_are_separate(self):
+        deploy,sync,runtime,item=self.build_receipt()
+        sync.clear()
+        sync.update(phase="blocked",target=14,low=10,high=10,reason="svn_authentication",codes=["E215004"],retry=False)
+        del self.report["clientBuild"]["clients"]["A"]["runtime"]
+        self.add("server","server").update(deployment="build-2")
+        report=self.review()
+        self.assertTrue(report["clientBuild"]["deployed"] and report["clientBuild"]["fix_included"])
+        client=report["clientBuild"]["clients"]["A"]
+        self.assertEqual((client["high"],client["ready"],client["retry"]),(10,False,False))
+        self.assertEqual(client["codes"],["E215004"])
+        self.assertEqual(report["groups"]["阻塞"],["case"])
+        self.assertEqual(report["groups"]["通过"],["server"])
+        self.assertFalse(report["all_verified"] or report["observations"]["case"]["close_allowed"])
+
+    def test_whole_revision_target_and_runtime_are_required(self):
+        deploy,sync,runtime,item=self.build_receipt()
+        self.assertTrue(self.review()["all_verified"])
+        for group,field,value in ((deploy,"serverReady",False),(deploy,"build","build-3"),(deploy,"fixIncluded",False),
+                                  (sync,"low",10),(sync,"high",15),(sync,"phase","plan"),(sync,"branch","^/other"),
+                                  (sync,"files",{}),(runtime,"version","v1"),(runtime,"resourcesVerified",False),
+                                  (runtime,"side","B"),(runtime,"zone","other"),(item,"frames",{})):
+            old=group[field]
+            group[field]=value
+            with self.subTest(field=field):
+                self.assertEqual(self.review()["groups"]["阻塞"],["case"])
+            group[field]=old
+        sync.clear()
+        sync.update(revision=14,files={"target.lua":dict(match=True)})
+        self.assertFalse(self.review()["clientBuild"]["clients"]["A"]["updated"])
+
+    def test_replay_never_replaces_a_live_frame(self):
+        deploy,sync,runtime,item=self.build_receipt()
+        for flags in (dict(phase="replay",version="v1"),dict(phase="acceptance",version="v2",liveFrame=False)):
+            item.update(flags)
+            report=self.review()
+            self.assertEqual(report["groups"]["阻塞"],["case"])
+            sample=report["observations"]["case"]
+            self.assertFalse(sample["close_allowed"] or sample["liveFrame"])
+            self.assertIn("没有本轮实际画面",sample["blocked"])
+
+    def test_other_client_copy_needs_its_own_runtime_and_receipt(self):
+        deploy,sync,runtime,item=self.build_receipt()
+        extra=self.add("pair","multi",sides=["A","B"])
+        extra.update(deployment="build-2",frames={"A":"a","B":"b"},evidence={"A":"one","B":"two"})
+        clients=self.report["clientBuild"]["clients"]
+        self.assertEqual(self.review()["groups"]["阻塞"],["pair"])
+        copy=dict(phase="copy_verified",revision=14,branch="^/demo",checked=1,keys=sync["keys"])
+        clients["B"]=dict(sync=sync,runtime=dict(runtime,side="B",proof="other"),copy=copy)
+        self.assertTrue(self.review()["all_verified"])
+        copy["checked"]=0
+        self.assertEqual(self.review()["groups"]["阻塞"],["pair"])
+        copy["checked"]=1
+        extra["frames"]["B"]="a"
+        self.assertEqual(self.review()["groups"]["阻塞"],["pair"])
+
     def test_actual_values_from_saved_output(self):
         item = self.add("reward","config",read={"count":{"path":["items",0,"num"]}})
         self.assertFalse(self.review()["all_verified"])

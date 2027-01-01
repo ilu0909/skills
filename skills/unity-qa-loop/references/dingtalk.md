@@ -124,6 +124,20 @@ dws sheet write-image --node $node --sheet-id $sid --range $cell --file $origina
 
 原生图片导出可能是带 `vm` 的 `#VALUE!`。工具按元数据、富值、内部关系和媒体文件逐层核实，只有链路有效才将该错误值识别为图片。普通错误、缺失文件、外链、未知富文本或无法核实的空格要人工复查。
 
+## 多服共用一张表
+
+共表时先确认原表和本轮目标服。整页查重。常规复测、进度更新和分派只处理已核实属于本服的记录，其他服不清理、不计入本服通过率。
+
+1. 先按完整编号列确定末行，读 BUG 页 A:I，含中间空行。按复现步骤 D、实际表现 E 中的服标记和版本对照本轮部署记录。明确本服后才分派、复测、补图、补日志或改进度。服号缺失、版本相互矛盾、同一记录混写多服时保留原行，先补证据。
+2. 按全表编号 A、问题 B、实际表现 E 查重。去掉服标记和版本再看是否同一表现，复核同义描述和触发条件。同服同一问题续写原编号。跨服仅标题相似时不合并。两服触发步骤、受影响对象和实际表现都一致，本服也独立复现时，按下方方法在原编号分版本补证。确认需要新增时，全表取号，重读目标空行。
+3. 只读预检用 `bug_delivery.py scope --receipt <本地回执.json>`。在本轮回执写 `multiServer=true` 并附 `scope`，内含同一 `id/sheetId`、本轮 `zone/version`、已核实的 `deployments`（服标记到该服版本标记数组）、`complete=true`、实际末行 `last` 和从第 2 行到末行的九格文字数组 `rows`。用明确、可区分的原文标记，勿把问题编号或回码当服号。原行用 `before.values`，追加用 `ranges=["append"]` 及 `expected`。检查 `related` 中的候选行。自动比对仅作初筛，缺少真实归属不能回填。
+4. 同服动作逐次重读，`content/image/log/retest/progress` 保留多服检查。补 H 时沿用同页同模板的五档单选样式，参照行可以不相邻。多服 `progress` 还须附补样式前后的 `before/after`，回查九格、C 的图片资源与尺寸、F 的真实链接和 H 的五项颜色。参照行仅取样式，不能复制单元格内容。
+
+**跨服复现同一问题**。先读取原编号和原服版本，保留原步骤、截图、原文、日志、进度、修复人员及配色。只在 E 原文后另起一段，标清本服、版本、触发步骤、实测差异和恢复条件。仅写实际改动的字段。F 有原服日志时保留原链接，在 E 的新段末尾用「查看日志」短标题链接到本次已核实的受限记录。F 原为空时，先回读 E，另一次单独补 F。不得把另一服的复现或修复当作原服结论。
+
+- 离线核验用 `bug_delivery.py supplement --receipt <本地回执.json> --profile <本地配置.json> --proof <本轮日志凭据.json>`。沿用完整 `scope` 和原编号的 `before/after`，附 `supplement`，含 `originZone、originVersion、steps、text、proof` 和已核对的 `sameSteps、sameSymptom、reproduced`。`text` 只填新增段正文，须含当前服和版本，`proof` 指向本轮独立复现证据。日志按[后台凭据](bug-logs.md#日志后台与-f-列核验)核实，不写明文地址。
+- `ranges` 只列 E 单格。两次快照都附 `actual` 的 E 单格 `raw_value`、C 原图、F 原始链接和 H 单格下拉。E 的原有富文本逐段保留。F 原为空时再附 `logFill.ranges` 单列 F 和 `logFill.after` 完整回读。普通 `scope/retest` 仍拦截跨服改写。信息不全、归属混杂、并发改行或凭据未核实时，保留本地记录。
+
 ## 读写示例
 
 `resolve_owner.py` 只对只读超时再查一次，先 45 秒，第二次最多 75 秒。Windows 上 `sheet info`、`sheet csv-get` 优先通过 PowerShell 7 用同一程序和原参数重读。没有 PowerShell 7 时直接启动原程序重读。权限错误、截断、两次超时或结果不完整时停止写入，核对登录身份和原表，按实际需要缩小范围只读复查。复制、创建、清空、写入、授权或发送回执不明，先查实际结果，禁止盲目重试。
@@ -151,7 +165,7 @@ dws sheet range update --node $node --sheet-id $sid --range "$col$row" --values 
 dws sheet csv-get --node $node --sheet-id $sid --range "A$($row):I$row" --format json
 ```
 
-旧四档为待处理、修复中、待复测、已通过。新模板 `includeDesign=true` 时第五项为「设计如此」`#DDE4ED`。读取同页已核实的上一行和目标 H 格的 `get-dropdown`，逐项对照单选、顺序与 `options.colorValueMap`。分别在回执 `dropdown.options` 放按序的 `value/color` 对，把该格真实颜色映射原样保存在 `dropdown.colorValueMap`。禁止根据预设颜色推断回读成功。兼容旧四档时明确使用 `includeDesign=false`，不降低已有五档模板。
+旧四档为待处理、修复中、待复测、已通过。新模板 `includeDesign=true` 时第五项为「设计如此」`#DDE4ED`。读取同页同模板已核实的五档参照行和目标 H 格的 `get-dropdown`，逐项对照单选、顺序与 `options.colorValueMap`。分别在回执 `dropdown.options` 放按序的 `value/color` 对，把该格真实颜色映射原样保存在 `dropdown.colorValueMap`。禁止根据预设颜色推断回读成功。兼容旧四档时明确使用 `includeDesign=false`，不降低已有五档模板。
 
 新增行可能只继承旧四项，不能只写进度文字。先取同页已核实的五档单选格和新行 H 格的原始回执。保留原来五项的顺序和各自实读颜色，包括「设计如此」。只有无模板或从四档首次扩为五档时，才用默认第五色。若新行缺项，只对该行修补并重新读取。新表或新增行缺下拉、样式时，`$first`、`$last` 限定本次范围。已有下拉先用 `get-dropdown` 核对并保留同类颜色。钉钉纵向居中用 `middle`，导出 Excel 后对应 `center`。尤其要核查写回绿色「已通过」后的对齐。
 
@@ -175,7 +189,7 @@ dws sheet range set-style --node $node --sheet-id $sid --range "H$($first):I$las
 dws sheet get-dropdown --node $node --sheet-id $sid --range $range --format json
 ```
 
-`bug_delivery.py progress --receipt <新增行核对.json>` 只读核对有五档参照行的新记录。提供 `id`、`sheetId`、`bug`、`row`、`reference` 和 `current`。两份回执分别填同一表格及页签 ID、各自行号和 `dropdown`，当前行另填问题编号 `bug`。两格分别回读，`column=H`，`first` 和 `last` 均为对应行号，`multi=false`，`options` 和 `colorValueMap` 按该格实读值整理。参考行须在当前行上方。行号变化、错页、继承四档、颜色和顺序不一致均不通过。首条记录直接按已核实的模板检查。
+`bug_delivery.py progress --receipt <新增行核对.json>` 只读核对有五档参照行的新记录。提供 `id`、`sheetId`、`bug`、`row`、`reference` 和 `current`。两份回执分别填同一表格及页签 ID、各自行号和 `dropdown`，当前行另填问题编号 `bug`。两格分别回读，`column=H`，`first` 和 `last` 均为对应行号，`multi=false`，`options` 和 `colorValueMap` 按该格实读值整理。参考行须与当前行不同。相邻行只有四档时，另找同页已核实的五档行。行号变化、错页、继承四档、颜色和顺序不一致均不通过。首条记录直接按已核实的模板检查。
 
 无模板新建时也将 C 列宽设为 208 像素。每次续测只更新确认过的单格，保留 C 原图及 F 的显示名、链接目标。禁止整行回填。
 
